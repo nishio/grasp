@@ -1744,6 +1744,7 @@ def build_parser() -> argparse.ArgumentParser:
             "Requires @helpfeel/cosense-cli's `cosense` binary in PATH and a working login.",
             "Global --store selects the local store to update.",
             "sync is for full hosted mirrors. Partial acquisition namespaces should be refreshed by rerunning acquire with the same criteria.",
+            "A recorded hosted source must match the requested project URL. A refused sync exits with status 1.",
             "Hosted lines[].id is stored separately as lines.external_line_id and is never mixed into local lines.line_id.",
             "Sync checks list-page descriptions for rewritten text. When a page is renamed, it also checks local links for sources outside the preview or recent scan.",
             "For an allowed sync, complete=true means the selected scan and its planned work finished. "
