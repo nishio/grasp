@@ -41,6 +41,7 @@ COMMANDS = [
     "log-records",
     "history",
     "activity",
+    "stream",
     "claim-page",
     "claims",
     "release-claim",

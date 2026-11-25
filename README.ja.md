@@ -109,6 +109,24 @@ clone せずに入れる場合は `pipx install git+https://github.com/nishio/gr
 既定の store は `~/.grasp/grasp.sqlite` です。1つの store に複数 project を入れられます。
 読む対象は `--project` で選びます。
 
+### Cosense の最近の更新行を読む
+
+```bash
+grasp stream --since 2026-01-01T00:00:00Z \
+  --project sample-notes --project sample-lab --json
+```
+
+`--since` 以上、`--until` 未満（省略時は現在）の更新行を読みます。ページは該当行の
+最新更新が新しい順です。各ページで `--lines-per-page` を超えた場合は新しい行を選び、
+元のページの行順に並べて表示します。ページ数は `--limit` で指定できます。
+コマンドの後ろの `--project` は複数指定でき、前に置いた `--project` や `GRASP_PROJECT`
+より優先します。どちらの指定もなければ手元の Cosense プロジェクトをすべて読みます。
+
+対象はローカルに保存された各行の現在の版です。同期や既読状態の記録は行いません。
+ローカルの行 ID と、取得できた場合の元の行 ID は別に返します。プロジェクト名は
+ローカルの別名です。取り込み時刻からリモート側の取得範囲は分かりません。
+読み取り専用で開いても、SQLite が通常の WAL 補助ファイルを管理する場合があります。
+
 ## AI エージェントに持たせる
 
 `grasp` は人間が毎回コマンドを覚えて叩くためだけの道具ではありません。Claude Code
