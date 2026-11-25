@@ -491,7 +491,7 @@ def build_parser() -> argparse.ArgumentParser:
         "stream",
         help="Read recently updated Cosense lines from the local store.",
         description="List pages by latest matching line update and show retained lines in page order.",
-        returns="since_inclusive, until_exclusive, seen_through, opened_at, projects[], more_pages, pages[]",
+        returns="store_schema_version, since_inclusive, until_exclusive, seen_through, opened_at, projects[], more_pages, pages[]",
         examples=[
             "grasp --project sample-notes stream --since 2026-01-01T00:00:00Z",
             "grasp stream --project sample-notes --project sample-lab --since 2026-01-01T00:00:00Z --json",
@@ -500,7 +500,9 @@ def build_parser() -> argparse.ArgumentParser:
             "Command-local --project options override the global --project or GRASP_PROJECT.",
             "Without a project selector, include all local Cosense projects.",
             "Projects are local namespaces. Stable local line IDs and external source line IDs are distinct.",
-            "Times in JSON are Unix seconds. Imported time describes the local project, not remote coverage.",
+            "Times in JSON are Unix seconds. Export time and hosted acquisition coverage describe their source snapshot.",
+            "Neither a local import time nor an acquisition record establishes the current remote coverage.",
+            "Stores from schema 13 have no external source line IDs. Stream reads those stores without rebuilding them.",
             "Reads current materialized rows only. No history, remote sync, or schema recovery.",
         ],
     )
@@ -9719,6 +9721,22 @@ def format_stream(result: dict[str, Any], aliases: LineIdAliases) -> str:
         f"window: [{result['since_inclusive']}, {result['until_exclusive']}) Unix seconds\n",
         f"pages: {len(result['pages'])}\n",
     ]
+    if not result["projects"]:
+        parts.append("No Cosense projects are imported in this store.\n")
+    else:
+        parts.append("Source records (Unix seconds; current remote coverage is unverified):\n")
+        for project in result["projects"]:
+            source = project["source"]
+            detail = [f"local import {project['local_imported_at']}"]
+            if source["kind"] == "export":
+                detail.append(f"exported {source['exported_at'] if source['exported_at'] is not None else 'unknown'}")
+            elif source["kind"] == "hosted":
+                acquisition = source["acquisition"]
+                detail.append(
+                    f"acquisition {acquisition['acquired_at']} ({acquisition['coverage']})"
+                    if acquisition else "acquisition coverage unknown"
+                )
+            parts.append(f"- {project['name']} ({source['kind']}; {', '.join(detail)})\n")
     for page in result["pages"]:
         parts.append(f"\n- {page['project']} / {page['title']} ({len(page['lines'])}/{page['matching_lines']} matching lines)\n")
         for line in page["lines"]:

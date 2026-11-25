@@ -9,7 +9,7 @@ import unittest
 from unittest.mock import patch
 
 from grasp.cli import main
-from grasp.sqlite_store import import_export_to_sqlite, import_markdown_folder_to_sqlite
+from grasp.sqlite_store import SQLiteStore, import_export_to_sqlite, import_markdown_folder_to_sqlite
 
 
 WINDOW = ["--since", "1970-01-01T09:01:40+09:00", "--until", "1970-01-01T00:03:20Z"]
@@ -118,7 +118,7 @@ class StreamTests(unittest.TestCase):
             old = self.store.read_bytes()
             code, output, errors = self.invoke("stream", *WINDOW)
             self.assertEqual((code, output), (2, ""))
-            self.assertIn("requires a current-schema store", errors)
+            self.assertIn("requires a supported-schema store", errors)
             self.assertEqual(self.store.read_bytes(), old)
             for method in (recover, hydrate, refresh):
                 method.assert_not_called()
@@ -139,6 +139,58 @@ class StreamTests(unittest.TestCase):
             self.assertEqual(result["pages"][0]["lines"][0]["text"], "new")
             self.assertEqual(self.store.read_bytes(), before)
             self.assertEqual(wal.read_bytes(), wal_before)
+
+    def test_reports_each_source_without_inferring_current_coverage(self):
+        self.import_project("export-alias", [])
+        self.import_project("other-alias", [])
+        with contextlib.closing(sqlite3.connect(self.store)) as connection, connection:
+            connection.execute("UPDATE projects SET exported = 50 WHERE name = 'export-alias'")
+            connection.execute(
+                "INSERT INTO metadata (key, value) VALUES (?, ?)",
+                ("project.export-alias.acquisition", '{"coverage":"partial","project_url":"ignored"}'),
+            )
+        store = SQLiteStore(self.store)
+        self.addCleanup(store.close)
+        source = "https://example.invalid/remote-project"
+        for alias, coverage in (("sample-alias", "partial"), ("copy-alias", "full-list")):
+            store.replace_project_with_cosense_pages(alias, [], source_export=f"cosense:{source}",
+                acquisition_metadata={"project_url": source, "coverage": coverage, "acquired_at": 150,
+                                      "criteria": {"searches": ["hidden fixture"]}})
+        store.replace_project_with_cosense_pages("stale-alias", [], source_export=f"cosense:{source}",
+            acquisition_metadata={"project_url": "https://example.invalid/elsewhere",
+                                  "coverage": "full-list", "acquired_at": 150})
+        result = self.read()
+        by_name = {project["name"]: project["source"] for project in result["projects"]}
+        self.assertEqual(by_name["export-alias"], {"kind": "export", "exported_at": 50, "acquisition": None})
+        self.assertEqual(by_name["sample-alias"]["acquisition"], {"acquired_at": 150, "coverage": "partial"})
+        self.assertEqual(by_name["copy-alias"]["acquisition"], {"acquired_at": 150, "coverage": "full-list"})
+        self.assertIsNone(by_name["stale-alias"]["acquisition"])
+        self.assertNotIn("example.invalid", json.dumps(result))
+        self.assertNotIn("hidden fixture", json.dumps(result))
+
+    def test_schema_13_reads_stable_local_line_ids_without_rebuilding(self):
+        with contextlib.closing(sqlite3.connect(self.store)) as connection:
+            connection.executescript("""
+                CREATE TABLE metadata(key TEXT PRIMARY KEY, value TEXT);
+                INSERT INTO metadata VALUES ('schema_version', '13'), ('project.local.source_type', 'cosense');
+                CREATE TABLE projects(name TEXT PRIMARY KEY, source_export TEXT NOT NULL, exported INTEGER,
+                                      imported_at INTEGER, pages INTEGER, lines INTEGER);
+                INSERT INTO projects VALUES ('local', 'example.json', 175, 180, 1, 1);
+                CREATE TABLE pages(project TEXT, id TEXT, title TEXT, PRIMARY KEY(project, id));
+                INSERT INTO pages VALUES ('local', 'page-id', 'Page');
+                CREATE TABLE lines(project TEXT, line_id TEXT, line_index INTEGER, page_id TEXT, text TEXT,
+                                   created INTEGER, updated INTEGER, user_id TEXT, PRIMARY KEY(project, line_id));
+                INSERT INTO lines VALUES ('local', 'page-id:0', 0, 'page-id', 'Text', 100, 150, NULL);
+            """)
+        before = self.store.read_bytes()
+        with patch("grasp.cli.recover_store_from_import_cache") as recover:
+            result = self.read()
+        recover.assert_not_called()
+        self.assertEqual(result["store_schema_version"], "13")
+        line, = result["pages"][0]["lines"]
+        self.assertEqual(line["local_line_id"], "page-id:0")
+        self.assertIsNone(line["external_line_id"])
+        self.assertEqual(self.store.read_bytes(), before)
 
     def test_invalid_arguments_and_missing_store(self):
         code, output, errors = self.invoke("stream", *WINDOW)

@@ -4,6 +4,7 @@ import argparse
 from bisect import bisect_right
 from contextlib import closing
 from datetime import datetime, timezone
+import json
 from pathlib import Path
 import sqlite3
 from typing import Any
@@ -11,6 +12,7 @@ from typing import Any
 from .sqlite_store import SCHEMA_VERSION, SQLITE_CONNECT_TIMEOUT_SECONDS, normalize_project_name
 
 
+LEGACY_STREAM_SCHEMA = "13"  # Same line schema, before external source IDs were added.
 AGE_STEPS_HOURS = (1, 2, 6, 8, 12, 24, 72, 168, 720, 1440, 2160, 4320, 8760)
 
 
@@ -64,18 +66,23 @@ def read_stream(
             connection.row_factory = sqlite3.Row
             connection.execute("BEGIN")
             schema = connection.execute("SELECT value FROM metadata WHERE key = 'schema_version'").fetchone()
-            if schema is None or schema["value"] != SCHEMA_VERSION:
-                raise ValueError("stream requires a current-schema store; rebuild it explicitly with grasp import")
+            schema_version = schema["value"] if schema else None
+            if schema_version not in {LEGACY_STREAM_SCHEMA, SCHEMA_VERSION}:
+                raise ValueError("stream requires a supported-schema store; rebuild it explicitly with grasp import")
             selected = select_projects(connection, projects)
             pages = read_pages(connection, [item["name"] for item in selected], since, until, limit)
             for page in pages[:limit]:
-                page["lines"] = read_lines(connection, page, since, until, lines_per_page)
+                page["lines"] = read_lines(
+                    connection, page, since, until, lines_per_page,
+                    external_ids=schema_version != LEGACY_STREAM_SCHEMA,
+                )
                 for line in page["lines"]:
                     line["telomere"] = line_marker(line["updated"], until, seen_through, opened_at)
     except (OSError, sqlite3.Error) as exc:
         raise ValueError(f"cannot read stream store: {exc}") from exc
 
     return {
+        "store_schema_version": schema_version,
         "since_inclusive": since,
         "until_exclusive": until,
         "seen_through": seen_through,
@@ -89,9 +96,11 @@ def read_stream(
 def select_projects(connection: sqlite3.Connection, projects: list[str]) -> list[dict[str, Any]]:
     rows = connection.execute(
         """
-        SELECT p.name, p.imported_at, m.value AS source_type
+        SELECT p.name, p.source_export, p.exported, p.imported_at, p.pages, p.lines,
+               m.value AS source_type, acquisition.value AS acquisition
         FROM projects AS p
         LEFT JOIN metadata AS m ON m.key = 'project.' || p.name || '.source_type'
+        LEFT JOIN metadata AS acquisition ON acquisition.key = 'project.' || p.name || '.acquisition'
         ORDER BY p.name
         """
     ).fetchall()
@@ -103,9 +112,39 @@ def select_projects(connection: sqlite3.Connection, projects: list[str]) -> list
     if unsupported:
         raise ValueError("stream requires Cosense project(s): " + ", ".join(sorted(unsupported)))
     return [
-        {"name": row["name"], "local_imported_at": row["imported_at"]}
+        {
+            "name": row["name"],
+            "local_imported_at": row["imported_at"],
+            "stored_pages": row["pages"],
+            "stored_lines": row["lines"],
+            "source": stream_source(row),
+        }
         for row in rows if row["source_type"] == "cosense" and (not names or row["name"] in names)
     ]
+
+
+def stream_source(row: sqlite3.Row) -> dict[str, Any]:
+    source_export = row["source_export"]
+    if source_export.startswith("cosense:"):
+        return {"kind": "hosted", "exported_at": None, "acquisition": stream_acquisition(row)}
+    return {"kind": "export" if source_export else "unknown", "exported_at": row["exported"], "acquisition": None}
+
+
+def stream_acquisition(row: sqlite3.Row) -> dict[str, Any] | None:
+    try:
+        acquisition = json.loads(row["acquisition"] or "null")
+    except (TypeError, ValueError):
+        return None
+    if not isinstance(acquisition, dict) or acquisition.get("project_url") != row["source_export"].removeprefix("cosense:"):
+        return None
+    checked_at = acquisition.get("acquired_at")
+    coverage = acquisition.get("coverage")
+    if type(checked_at) is not int or checked_at <= 0 or checked_at > row["imported_at"]:
+        return None
+    if coverage not in ("partial", "full-list"):
+        return None
+    # Keep only the evidence needed here, never the URL, criteria, or page manifest.
+    return {"acquired_at": checked_at, "coverage": coverage}
 
 
 def read_pages(
@@ -132,11 +171,13 @@ def read_pages(
 
 def read_lines(
     connection: sqlite3.Connection, page: dict[str, Any], since: int, until: int, limit: int,
+    *, external_ids: bool,
 ) -> list[dict[str, Any]]:
+    external_id = "external_line_id" if external_ids else "NULL AS external_line_id"
     rows = connection.execute(
-        """
+        f"""
         SELECT * FROM (
-            SELECT line_id AS local_line_id, external_line_id, line_index, text, created, updated, user_id
+            SELECT line_id AS local_line_id, {external_id}, line_index, text, created, updated, user_id
             FROM lines
             WHERE project = ? AND page_id = ? AND updated >= ? AND updated < ?
             ORDER BY updated DESC, line_index, line_id

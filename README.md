@@ -136,10 +136,15 @@ repeated and takes precedence over global `--project` and `GRASP_PROJECT`.
 With neither selector, the command reads all local Cosense projects.
 
 The command reads the locally stored versions of lines and does not run sync
-or record a reading checkpoint. It includes distinct local and source line IDs
-when available. Project names are local aliases, and import times do not
-indicate remote coverage. SQLite may maintain its usual WAL sidecar files while
-opening the read-only store.
+or record a reading checkpoint. A line timestamp orders that local view,
+which may include local edits. It includes distinct local and source line IDs
+when available. Stores with schema 13 can be read without rebuilding and have
+no external line IDs. Project names are local aliases. Each project reports its
+local import time and the source evidence available in the store. An export can
+have an export timestamp. A hosted acquisition can record its acquisition time
+and whether the initial page collection was partial or full-list. Neither time
+verifies the current remote coverage. SQLite may maintain its usual WAL sidecar
+files while opening the read-only store.
 
 ## Use It Through an Agent
 
