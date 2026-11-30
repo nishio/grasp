@@ -8084,7 +8084,8 @@ def main(argv: list[str] | None = None) -> int:
         parser.error_lines(store_missing_error(args.store))
 
     if args.command == "stream":
-        projects = args.stream_projects or ([args.project] if args.project is not None else [])
+        global_project = (args.project or "").strip()
+        projects = args.stream_projects or ([global_project] if global_project else [])
         try:
             result = read_stream(
                 args.store, projects, since=args.since, until=args.until, limit=args.limit,

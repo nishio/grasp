@@ -86,6 +86,8 @@ class StreamTests(unittest.TestCase):
         wiki.mkdir()
         (wiki / "page.md").write_text("# Markdown", encoding="utf-8")
         import_markdown_folder_to_sqlite(wiki, self.store, project_name="markdown-local")
+        with patch.dict(os.environ, {"GRASP_PROJECT": ""}):
+            self.assertEqual([item["name"] for item in self.read()["projects"]], ["lab-local", "notes-local"])
         with patch.dict(os.environ, {"GRASP_PROJECT": "notes-local"}):
             self.assertEqual([item["name"] for item in self.read()["projects"]], ["notes-local"])
             explicit = self.read("--project", "lab-local")
