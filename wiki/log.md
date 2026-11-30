@@ -2147,13 +2147,13 @@ Implemented [[gyazo-local-media]]: scan references, reuse local files, bounded f
 ## [2026-11-09 13:55] decision | Markdown と Cosense の hashtag のドットの扱いの違いを受容し、先回り実装しない
 - Cosense では `#1.2` は `1.2` へのリンクだが、PR #111 以降の Markdown では `1` になる。nishio 判断: この挙動差は既知として受容し、困るという意見が出るまで数字ドットの例外などを先回りで実装しない。[[markdown-obsidian-indexed-mirror]] の 2026-11-09 Update に追記。
 
-## [2026-11-14 13:55] file back | Cosense の名前の正規化（空白→_）と grasp の差を記録し、数字のみ [1] の古い記述を直す
-- [[cosense-json-export]] gotcha 3: 「数字のみ `[1]` を link から除外」は `1.5.0` 以降の実装（internal link として拾う）と食い違ったまま残っていた（[2026-06-23] の lint が指摘済み）。`parse_cosense_links` で確認して current facts に直した。
-- [[cosense-json-export]] gotcha 5 に訂正、Update (2026-11-14)、Open Question を追加: Cosense の `linksLc` / `titleLc` は小文字化 ＋ 空白→`_`（`@helpfeel/cosense-cli` の `toTitleLc` と `readPage` help）。grasp の `normalize_title` は `_` と空白を同一視しない。手元の別 project の export（3536 pages、本文のリンク 33857 本）で、Cosense の規則なら解決し grasp では unresolved になるリンクは 10 本（distinct 9 名前）、逆向きは 0 本。nishio project は未計測。
-- 実装は変えていない。`_` と空白を同一視するかは Open Question として残した（store generation と既存 handle の解決が変わるため、判断は nishio）。
-
 ## [2026-11-20 00:05] implementation+file back | sync の部分コミット（1.14.6）と、Gyazo branch への origin/main の取り込み
 - 動機: 2026-11-19 22:20 ごろ `nishio` project の `sync --limit 3000` が 517 件の差分を取る途中の HTTP 429 で落ち、1 件も書かれなかった（[[cosense-fetch-rate-limit]] の「scope の限界」にあった「sync は部分コミットしない」そのもの）。
 - 実装: `sync_from_cosense` は変わった page を古い変更から順に読み、`--commit-every`（既定 50）page ごとに upsert する。retry を使い切ったら書けた分を残して `complete=false` / `diagnostic.type=sync_interrupted` を返し、CLI は exit 1。古い変更から書くのは、recent sync が updated 降順で最初の未変更 page に当たると走査を止めるため。Retry-After は stderr にあれば下限にする（現行 cosense CLI は出さない）。待ちを削る・並列を増やす変更はしていない。テスト 8 件追加。[[grasp-v1-implemented]] の sync facts、[[history]] の `1.14.6`、[[grasp-backlog]] を更新。
 - 取り込み: Mac の作業 branch `codex/gyazo-local-media` の 4 commit（072e737・faa8232・98eb802・8bcbf9e。後ろの 3 つは README と wiki の例の path を直して作り直した版で、手元の元の SHA は d99ec0a・e4322ac・caaa4be）に origin/main（PR #111・#112 ほか 10 commit）を merge した。衝突は wiki の Markdown だけで、両側が同じ 1.14.3 の事実を別々に書いていた（branch 側は引けない SHA `55240a7` のまま）。main 側の文を採り、branch 側にだけあった「connection-level transient の retry は未実装」と backlog の lock 負けの項を残した。log は両側を日付順に並べた。
 - direct Markdown patch fallback: 共有の `.grasp/file-back.sqlite` は別の checkout（Mac の primary worktree）にあり、そこは動いている grasp なので書かなかった。この worktree には写しを置いて `reconcile-markdown --dry-run` で blocker 0 を確かめた。merge する側は primary の store で `reconcile-markdown --dry-run` → reconcile を行うこと。
+
+## [2026-11-14 13:55] file back | Cosense の名前の正規化（空白→_）と grasp の差を記録し、数字のみ [1] の古い記述を直す
+- [[cosense-json-export]] gotcha 3: 「数字のみ `[1]` を link から除外」は `1.5.0` 以降の実装（internal link として拾う）と食い違ったまま残っていた（[2026-06-23] の lint が指摘済み）。`parse_cosense_links` で確認して current facts に直した。
+- [[cosense-json-export]] gotcha 5 に訂正、Update (2026-11-14)、Open Question を追加: Cosense の `linksLc` / `titleLc` は小文字化 ＋ 空白→`_`（`@helpfeel/cosense-cli` の `toTitleLc` と `readPage` help）。grasp の `normalize_title` は `_` と空白を同一視しない。手元の別 project の export（3536 pages、本文のリンク 33857 本）で、Cosense の規則なら解決し grasp では unresolved になるリンクは 10 本（distinct 9 名前）、逆向きは 0 本。nishio project は未計測。
+- 実装は変えていない。`_` と空白を同一視するかは Open Question として残した（store generation と既存 handle の解決が変わるため、判断は nishio）。
