@@ -2157,3 +2157,7 @@ Implemented [[gyazo-local-media]]: scan references, reuse local files, bounded f
 - [[cosense-json-export]] gotcha 3: 「数字のみ `[1]` を link から除外」は `1.5.0` 以降の実装（internal link として拾う）と食い違ったまま残っていた（[2026-06-23] の lint が指摘済み）。`parse_cosense_links` で確認して current facts に直した。
 - [[cosense-json-export]] gotcha 5 に訂正、Update (2026-11-14)、Open Question を追加: Cosense の `linksLc` / `titleLc` は小文字化 ＋ 空白→`_`（`@helpfeel/cosense-cli` の `toTitleLc` と `readPage` help）。grasp の `normalize_title` は `_` と空白を同一視しない。手元の別 project の export（3536 pages、本文のリンク 33857 本）で、Cosense の規則なら解決し grasp では unresolved になるリンクは 10 本（distinct 9 名前）、逆向きは 0 本。nishio project は未計測。
 - 実装は変えていない。`_` と空白を同一視するかは Open Question として残した（store generation と既存 handle の解決が変わるため、判断は nishio）。
+
+## [2026-11-30 21:16] file back | PR の log 競合は末尾に置いて解く（reconcile-markdown は log_append を末尾に採用する）
+- PR #113 を rebase して log の競合を日付順に解いて merge したところ、merge 後の `reconcile-markdown` がその項を末尾に採用して log を正規化し、順序だけの差分を入れる PR #116 がもう 1 本要った。PR の log 競合はその項を末尾に置いて解けば後始末が要らない。[[grasp-backlog]] の mode2 Markdown 直接編集 policy guard の項に実例として追記。
+- 同じ回に PR #108（uv/uvx を推す）を close（#110 の pipx で方針が決まっていたため）。
