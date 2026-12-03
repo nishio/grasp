@@ -2161,3 +2161,9 @@ Implemented [[gyazo-local-media]]: scan references, reuse local files, bounded f
 ## [2026-11-30 21:16] file back | PR の log 競合は末尾に置いて解く（reconcile-markdown は log_append を末尾に採用する）
 - PR #113 を rebase して log の競合を日付順に解いて merge したところ、merge 後の `reconcile-markdown` がその項を末尾に採用して log を正規化し、順序だけの差分を入れる PR #116 がもう 1 本要った。PR の log 競合はその項を末尾に置いて解けば後始末が要らない。[[grasp-backlog]] の mode2 Markdown 直接編集 policy guard の項に実例として追記。
 - 同じ回に PR #108（uv/uvx を推す）を close（#110 の pipx で方針が決まっていたため）。
+
+## [2026-12-04 03:09] lint | 10-07 以降の lint（1.14.6 で解消した「sync は部分コミットしない」に印 1 件）
+- 機械 lint: 54 page、重複 0、真の壊れた wikilink 0、index 未登録 0、frontmatter 不備 0、release ledger / current facts version drift 0。孤立 3 件（[[ai-agent-implementation-experiment]]・[[human-harness-and-grasp]]・[[security-triage-disagreement-graph]]、いずれも index 登録済みの concept）は 10-07 と同じく判断保留で残置。
+- 意味的: 10-07 以降の wiki 変更（11-03 の食い違い修正、11-09 の PR #111 file back と hashtag ドットの判断、11-14 の Cosense 名前正規化、11-20 の 1.14.6 sync 部分コミット、11-30 の log 競合の解き方）を見た。[[cosense-fetch-rate-limit]] の「scope の限界」節の「sync は部分コミットしない」は、同ページ Updates 2026-11-20 で 1.14.5 までの状態と書かれていたが本文に印が無かったので、lint 印で Updates を指した。summary・[[grasp-backlog]]・[[history]] は既に 1.14.6 を反映している。
+- direct Markdown patch fallback: この checkout は galleria の wiki 森の同期用の写し（`pull --ff-only` で追従）で `.grasp/file-back.sqlite` が無い。ここで store を作ると primary の store と別の authority になるので、grasp write-first を使わず Markdown を直接直した。merge する側は primary の store で `reconcile-markdown --dry-run` → reconcile を行うこと。
+- 共有 main に直接 push しない規約に従い、branch に置いた（main への取り込みは人間が決める）。

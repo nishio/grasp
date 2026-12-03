@@ -38,7 +38,7 @@ title: cosense-fetch-rate-limit
 意図的に **retry-only** に絞った (owner 判断)。残る弱点:
 
 - **proactive pacing (最小リクエスト間隔) は無い** → 依然として連打で窓を枯らしやすい。枯れても待って回復する reactive のみ。
-- **sync は部分コミットしない** — `sync_from_cosense` は changed page を全 fetch してから最後に一括 upsert。retry で 429 は吸収されるが、retry を使い切って落ちると 1 件もコミットされない (acquire は per-page try で耐える)。
+- **sync は部分コミットしない** — `sync_from_cosense` は changed page を全 fetch してから最後に一括 upsert。retry で 429 は吸収されるが、retry を使い切って落ちると 1 件もコミットされない (acquire は per-page try で耐える)。（2026-12-04 lint: 1.14.5 までの状態。`1.14.6` で部分コミットを実装済み → 下の Updates 2026-11-20）
 - Retry-After 非露出の制約は不変。
 
 ## Updates
