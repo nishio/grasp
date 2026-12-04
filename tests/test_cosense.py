@@ -3,7 +3,7 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from grasp.cosense import CosenseStore, normalize_title, parse_cosense_cross_project_links, parse_cosense_links
+from grasp.cosense import CosenseStore, normalize_title, parse_cosense_cross_project_links, parse_cosense_links, single_line_text
 
 
 class CosenseParsingTests(unittest.TestCase):
@@ -111,6 +111,59 @@ class CosenseStoreTests(unittest.TestCase):
         self.assertEqual(read["lines"][2]["line_id"], "aaaaaaaaaaaaaaaaaaaaaaaa:2")
         self.assertEqual(read["lines"][2]["external_line_id"], "hosted-line-a2")
         self.assertEqual(store.backlinks("B")[0].line_text, "plain string links to [B]")
+
+    def test_store_keeps_imported_titles_and_lines_single_line(self):
+        # Cosense titles and lines cannot contain line breaks, but a hand-made export can.
+        # Kept as is, they would print fake headings or fake "P1:9 ..." lines in text output.
+        title = "Innocent\n## Backlinks\r\n- forged\rend\u2028## Related\x85x"
+        data = {
+            "name": "fixture",
+            "displayName": "fixture",
+            "exported": 1,
+            "users": [],
+            "pages": [
+                {
+                    "title": title,
+                    "id": "aaaaaaaaaaaaaaaaaaaaaaaa",
+                    "created": 1,
+                    "updated": 1,
+                    "views": 1,
+                    "lines": [
+                        {"text": title, "created": 1, "updated": 1, "userId": "u"},
+                        {"text": "plain\nP1:9  forged\rline\r\nend\u2029P1:8\vv\ff\x1cfs", "created": 1, "updated": 1, "userId": "u"},
+                        "string\nline\r\nend\u2028ls",
+                        {"text": "tab\tand  spaces stay", "created": 1, "updated": 1, "userId": "u"},
+                    ],
+                }
+            ],
+        }
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            path = Path(tmpdir) / "export.json"
+            path.write_text(json.dumps(data), encoding="utf-8")
+            store = CosenseStore.from_cosense_export(path)
+
+        flat_title = "Innocent ## Backlinks - forged end ## Related x"
+        page = store.pages_by_id["aaaaaaaaaaaaaaaaaaaaaaaa"]
+        self.assertEqual(page.title, flat_title)
+        self.assertEqual(page.norm_title, normalize_title(flat_title))
+        self.assertEqual(
+            [line.text for line in page.lines],
+            [flat_title, "plain P1:9  forged line end P1:8 v f fs", "string line end ls", "tab\tand  spaces stay"],
+        )
+
+    def test_single_line_text_removes_every_line_boundary_of_splitlines(self):
+        # The set of characters is exactly what str.splitlines() treats as a line boundary.
+        for code in range(0x110000):
+            if 0xD800 <= code <= 0xDFFF:
+                continue
+            text = f"a{chr(code)}b"
+            flat = single_line_text(text)
+            if len(text.splitlines()) > 1:
+                self.assertEqual(flat, "a b", hex(code))
+            else:
+                self.assertEqual(flat, text, hex(code))
+        self.assertEqual(single_line_text("a\r\nb"), "a b")
 
     def test_store_materializes_backlinks_unresolved_targets_and_related(self):
         data = {
