@@ -605,6 +605,24 @@ class MarkdownImportTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "directory basename"):
                 MarkdownMirror.from_folder(root, exclude_dirs=("raw/private",))
 
+    def test_catalog_only_import_rejects_exclude_dir_paths(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            root = Path(tmpdir) / "wiki"
+            root.mkdir()
+            (root / "A.md").write_text("# A\n", encoding="utf-8")
+            store_path = Path(tmpdir) / "store.sqlite"
+
+            for bad in ("../raw", "raw/private", "raw\\private", "..", "."):
+                with self.subTest(exclude_dir=bad):
+                    with self.assertRaisesRegex(ValueError, "directory basename"):
+                        import_markdown_folder_to_sqlite(
+                            root,
+                            store_path,
+                            project_name="wiki",
+                            catalog_only=True,
+                            exclude_dirs=(bad,),
+                        )
+
     def test_first_h1_is_title_when_frontmatter_title_is_missing(self):
         with tempfile.TemporaryDirectory() as tmpdir:
             root = Path(tmpdir)
@@ -1899,6 +1917,60 @@ class MarkdownImportTests(unittest.TestCase):
             self.assertEqual((backup_dir / "A.md").read_text(encoding="utf-8"), "# Alpha\nlinks to [[B]]\n")
             self.assertEqual((backup_dir / "B.md").read_text(encoding="utf-8"), "# B\n")
             self.assertIn("title: A", (root / "A.md").read_text(encoding="utf-8"))
+
+    def test_export_markdown_refuses_backup_dir_inside_output_before_writing(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            root = Path(tmpdir) / "wiki"
+            root.mkdir()
+            (root / "A.md").write_text("# Alpha\nlinks to [[B]]\n", encoding="utf-8")
+            (root / "B.md").write_text("# B\n", encoding="utf-8")
+            store_path = Path(tmpdir) / "store.sqlite"
+            import_markdown_folder_to_sqlite(root, store_path, project_name="wiki", catalog_only=True)
+
+            # The output folder reached through a symlink: the check must compare resolved paths.
+            link = Path(tmpdir) / "link-to-wiki"
+            try:
+                link.symlink_to(root.resolve(), target_is_directory=True)
+            except (OSError, NotImplementedError) as error:
+                self.skipTest(f"symlink unavailable: {error}")
+            results = {}
+            backup_dirs = {
+                "inside": root / "backup",
+                "same": root,
+                "deep inside": root / "deep" / "backup",
+                "inside through a symlink": link / "backup",
+            }
+            for name, backup_dir in backup_dirs.items():
+                results[name] = subprocess.run(
+                    [
+                        sys.executable,
+                        "-m",
+                        "grasp",
+                        "--json",
+                        "--store",
+                        str(store_path),
+                        "--project",
+                        "wiki",
+                        "export-markdown",
+                        "--output",
+                        str(root),
+                        "--allow-projection-overwrite",
+                        "--allow-incomplete-markdown-export",
+                        "--backup-dir",
+                        str(backup_dir),
+                    ],
+                    text=True,
+                    capture_output=True,
+                )
+            a_text = (root / "A.md").read_text(encoding="utf-8")
+            backup_created = (root / "backup").exists() or (root / "deep").exists()
+
+        for name, completed in results.items():
+            with self.subTest(backup_dir=name):
+                self.assertNotEqual(completed.returncode, 0)
+                self.assertIn("backup dir must be outside the output folder", completed.stderr)
+        self.assertEqual(a_text, "# Alpha\nlinks to [[B]]\n")
+        self.assertFalse(backup_created)
 
     def test_read_hydrate_catalog_page_parses_only_selected_markdown_file(self):
         with tempfile.TemporaryDirectory() as tmpdir:
