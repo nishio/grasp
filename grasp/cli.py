@@ -27,6 +27,7 @@ from .markdown import (
     MarkdownCollisionError,
     MarkdownMirror,
     iter_markdown_files,
+    markdown_source_is_inside_folder,
     markdown_projection_text,
     markdown_wikilink_target,
     parse_frontmatter_values,
@@ -3812,6 +3813,13 @@ def run_rename_page(store: SQLiteStore, args: argparse.Namespace) -> dict[str, A
         **event_metadata(args),
     )
     def project_rename() -> dict[str, Any]:
+        # Check the file to remove before reading or writing any file, so that a refused
+        # removal leaves no new file behind (the store is reverted).
+        removable_previous_projection_file(
+            args.output,
+            rename_result["previous_source_path"],
+            rename_result["source_path"],
+        )
         guard_dirty_projection_paths(
             store,
             args.output,
@@ -7833,7 +7841,12 @@ def _safe_replay_relative_path(relative_path: str) -> str:
 
 def _safe_replay_output_path(output: Path, relative_path: str) -> Path:
     relative = Path(_safe_replay_relative_path(relative_path))
-    return output / relative
+    target = output / relative
+    # reconcile-markdown reads these files into the store, and replay/revert write them:
+    # a symlinked file or parent directory must not lead outside the output folder.
+    if not markdown_source_is_inside_folder(output, target):
+        raise ValueError(f"Markdown projection path resolves outside the output folder (or into a hidden folder): {target}")
+    return target
 
 
 def _compare_or_write_replay_projection(
@@ -7850,8 +7863,10 @@ def _compare_or_write_replay_projection(
     changed_files: list[str] = []
     missing_files: list[str] = []
     written_files: list[str] = []
+    # Check every path before comparing or writing any file.
+    targets = {relative_path: _safe_replay_output_path(output, relative_path) for relative_path in projections}
     for relative_path, text in sorted(projections.items()):
-        target = _safe_replay_output_path(output, relative_path)
+        target = targets[relative_path]
         if not target.exists():
             missing_files.append(relative_path)
             if not check:

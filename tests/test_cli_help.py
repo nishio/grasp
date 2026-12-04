@@ -3176,6 +3176,501 @@ class CliHelpTests(unittest.TestCase):
         self.assertFalse(new_exists_after_revert)
         self.assertTrue(replay_after_revert["ok"])
 
+    def test_write_page_does_not_write_through_symlink_outside_output_folder(self):
+        # Each case gets its own vault and store: write-page exports every changed
+        # projection file, so one outside symlink would also block the other cases.
+        def run_case(case_dir: Path, case: str) -> tuple[subprocess.CompletedProcess, list[str], str]:
+            root = case_dir / "vault"
+            outside = case_dir / "outside"
+            root.mkdir(parents=True)
+            outside.mkdir()
+            (root / "Log.md").write_text("# Log\n\n- see [[Notes]] [[Aaa]]\n", encoding="utf-8")
+            (root / "Notes.md").write_text("# Notes\nold\n", encoding="utf-8")
+            (root / "Aaa.md").write_text("# Aaa\nold\n", encoding="utf-8")
+            store_path = case_dir / "store.sqlite"
+
+            def grasp(*args: str) -> subprocess.CompletedProcess:
+                return subprocess.run(
+                    [sys.executable, "-m", "grasp", "--json", "--store", str(store_path), "--project", "vault", *args],
+                    text=True,
+                    capture_output=True,
+                )
+
+            imported = grasp("import", "--markdown", str(root))
+            self.assertEqual(imported.returncode, 0, imported.stderr)
+            victim = outside / "victim.txt"
+            victim.write_text("ORIGINAL\n", encoding="utf-8")
+            output = ["--output", str(root), "--no-journal"]
+            # After the import, a file in the folder is replaced by a symlink
+            # (for example by a later `git pull`), or a directory symlink is added.
+            if case == "relative file symlink":
+                # write-page exports every projection file that differs from the store, so
+                # writing Aaa also writes Notes.md. Aaa.md sorts first and must not be
+                # written either: the check runs before any file is written.
+                (root / "Notes.md").unlink()
+                (root / "Notes.md").symlink_to(Path("..") / "outside" / "victim.txt")
+                completed = grasp("write-page", "Aaa", "--line", "# Aaa", "--line", "replaced", *output)
+            elif case == "sibling folder with the same name prefix":
+                sibling = case_dir / "vault-private"
+                sibling.mkdir()
+                victim = sibling / "victim.txt"
+                victim.write_text("ORIGINAL\n", encoding="utf-8")
+                (root / "Notes.md").unlink()
+                (root / "Notes.md").symlink_to(Path("..") / "vault-private" / "victim.txt")
+                completed = grasp("write-page", "Notes", "--line", "# Notes", "--line", "replaced", *output)
+            elif case == "absolute file symlink":
+                (root / "Notes.md").unlink()
+                (root / "Notes.md").symlink_to(victim.resolve())
+                completed = grasp("write-page", "Notes", "--line", "# Notes", "--line", "replaced", *output)
+            elif case == "symlinked parent directory":
+                (root / "sub").symlink_to(Path("..") / "outside", target_is_directory=True)
+                completed = grasp("write-page", "Created", "--create", "--path", "sub/Created.md", "--line", "# Created", *output)
+            else:
+                raise AssertionError(case)
+            aaa_text = (root / "Aaa.md").read_text(encoding="utf-8")
+            return completed, sorted(path.name for path in outside.iterdir()), victim.read_text(encoding="utf-8"), aaa_text
+
+        cases = ["relative file symlink", "absolute file symlink", "symlinked parent directory", "sibling folder with the same name prefix"]
+        with tempfile.TemporaryDirectory() as tmpdir:
+            try:
+                Path(tmpdir, "probe").symlink_to("missing")
+            except (OSError, NotImplementedError) as error:
+                self.skipTest(f"symlink unavailable: {error}")
+            results = {case: run_case(Path(tmpdir) / f"case{index}", case) for index, case in enumerate(cases)}
+
+            # A symlink that stays inside the output folder is still written through,
+            # also when the output folder itself is given through a symlink.
+            root = Path(tmpdir) / "inside" / "vault"
+            (root / "notes").mkdir(parents=True)
+            (root / "notes" / "inside.txt").write_text("# Inside\nold\n", encoding="utf-8")
+            (root / "Inside.md").symlink_to(Path("notes") / "inside.txt")
+            linked_root = Path(tmpdir) / "inside" / "linked-vault"
+            linked_root.symlink_to(root.resolve(), target_is_directory=True)
+            store_path = Path(tmpdir) / "inside" / "store.sqlite"
+            base = [sys.executable, "-m", "grasp", "--json", "--store", str(store_path), "--project", "vault"]
+            subprocess.run([*base, "import", "--markdown", str(root)], check=True, text=True, capture_output=True)
+            inside = subprocess.run(
+                [*base, "write-page", "Inside", "--line", "# Inside", "--line", "new", "--output", str(linked_root), "--no-journal"],
+                text=True,
+                capture_output=True,
+            )
+            inside_text = (root / "notes" / "inside.txt").read_text(encoding="utf-8")
+
+        for case, (completed, outside_files, victim_text, aaa_text) in results.items():
+            with self.subTest(case=case):
+                self.assertEqual(completed.returncode, 2, completed.stderr)
+                self.assertIn("resolves outside the output folder", completed.stderr)
+                self.assertIn("store was reverted with event", completed.stderr)
+                self.assertEqual(outside_files, ["victim.txt"])
+                self.assertEqual(victim_text, "ORIGINAL\n")
+                self.assertEqual(aaa_text, "# Aaa\nold\n")
+        self.assertEqual(inside.returncode, 0, inside.stderr)
+        self.assertEqual(inside_text, "# Inside\nnew\n")
+
+    def test_markdown_reads_after_import_do_not_follow_symlinks_out_of_the_folder(self):
+        # After the import, files in the vault are replaced by symlinks to outside (for
+        # example by a later `git pull`). Commands that read Markdown files again must not
+        # put the outside content into the store. "vault-private" checks that a sibling
+        # folder whose name starts with the vault name is also outside.
+        def make_vault(case_dir: Path) -> tuple[Path, Path, list[str]]:
+            root = case_dir / "vault"
+            (root / "sub").mkdir(parents=True)
+            (root / "Log.md").write_text("# Log\n\n- see [[Notes]] [[Deep]] [[Sibling]]\n", encoding="utf-8")
+            for name in ("Notes", "Sibling"):
+                (root / f"{name}.md").write_text(f"# {name}\nold\n", encoding="utf-8")
+            (root / "sub" / "Deep.md").write_text("# Deep\nold\n", encoding="utf-8")
+            store_path = case_dir / "store.sqlite"
+            base = [sys.executable, "-m", "grasp", "--store", str(store_path), "--project", "vault"]
+            return root, store_path, base
+
+        def swap_to_outside(case_dir: Path, root: Path) -> None:
+            outside = case_dir / "outside"
+            (outside / "sub").mkdir(parents=True)
+            (outside / "secret.txt").write_text("# Notes\nOUTSIDE-FILE\n", encoding="utf-8")
+            (outside / "sub" / "Deep.md").write_text("# Deep\nOUTSIDE-DIRECTORY\n", encoding="utf-8")
+            (case_dir / "vault-private").mkdir()
+            (case_dir / "vault-private" / "secret.txt").write_text("# Sibling\nOUTSIDE-SIBLING\n", encoding="utf-8")
+            (root / "Notes.md").unlink()
+            (root / "Notes.md").symlink_to(Path("..") / "outside" / "secret.txt")
+            (root / "Sibling.md").unlink()
+            (root / "Sibling.md").symlink_to(Path("..") / "vault-private" / "secret.txt")
+            (root / "sub" / "Deep.md").unlink()
+            (root / "sub").rmdir()
+            (root / "sub").symlink_to((outside / "sub").resolve(), target_is_directory=True)
+
+        def run(args: list[str]) -> subprocess.CompletedProcess:
+            return subprocess.run(args, text=True, capture_output=True)
+
+        def stored_text(store_path: Path) -> str:
+            connection = sqlite3.connect(store_path)
+            try:
+                return "\n".join(row[0] for row in connection.execute("SELECT text FROM lines"))
+            finally:
+                connection.close()
+
+        secrets = ("OUTSIDE-FILE", "OUTSIDE-DIRECTORY", "OUTSIDE-SIBLING")
+        with tempfile.TemporaryDirectory() as tmpdir:
+            try:
+                Path(tmpdir, "probe").symlink_to("missing")
+            except (OSError, NotImplementedError) as error:
+                self.skipTest(f"symlink unavailable: {error}")
+
+            # read --refresh: the page keeps its stored lines and reports why.
+            case = Path(tmpdir) / "refresh"
+            root, store_path, base = make_vault(case)
+            run([*base, "import", "--markdown", str(root)]).check_returncode()
+            swap_to_outside(case, root)
+            refreshed = {title: run([*base, "--json", "read", title, "--refresh"]) for title in ("Notes", "Deep", "Sibling")}
+            refresh_store_text = stored_text(store_path)
+
+            # catalog-only import: search scans files of pages that are not parsed yet,
+            # and read --hydrate parses one file.
+            case = Path(tmpdir) / "catalog"
+            root, catalog_store_path, base = make_vault(case)
+            run([*base, "import", "--markdown", str(root), "--catalog-only"]).check_returncode()
+            swap_to_outside(case, root)
+            catalog_search = {secret: run([*base, "--json", "search", secret, "--hydrate-limit", "5"]) for secret in secrets}
+            hydrated = {title: run([*base, "read", title, "--hydrate"]) for title in ("Notes", "Deep", "Sibling")}
+            chunk = run([*base, "--json", "hydrate-markdown", "--limit", "10"])
+            catalog_store_text = stored_text(catalog_store_path)
+
+            # reconcile-markdown: refused before any store change.
+            case = Path(tmpdir) / "reconcile"
+            root, reconcile_store_path, base = make_vault(case)
+            run([*base, "import", "--markdown", str(root)]).check_returncode()
+            swap_to_outside(case, root)
+            reconciled = run([*base, "reconcile-markdown", "--output", str(root), "--no-journal"])
+            connection = sqlite3.connect(reconcile_store_path)
+            try:
+                reconcile_events = [row[0] for row in connection.execute("SELECT event_type FROM events")]
+            finally:
+                connection.close()
+            reconcile_store_text = stored_text(reconcile_store_path)
+            outside_after_reconcile = (case / "outside" / "secret.txt").read_text(encoding="utf-8")
+
+            # reconcile-markdown with only the sibling-folder symlink.
+            case = Path(tmpdir) / "reconcile-sibling"
+            root, sibling_store_path, base = make_vault(case)
+            run([*base, "import", "--markdown", str(root)]).check_returncode()
+            (case / "vault-private").mkdir()
+            (case / "vault-private" / "secret.txt").write_text("# Sibling\nOUTSIDE-SIBLING\n", encoding="utf-8")
+            (root / "Sibling.md").unlink()
+            (root / "Sibling.md").symlink_to(Path("..") / "vault-private" / "secret.txt")
+            reconciled_sibling = run([*base, "reconcile-markdown", "--output", str(root), "--no-journal"])
+            sibling_store_text = stored_text(sibling_store_path)
+
+        for title, completed in refreshed.items():
+            with self.subTest(command="read --refresh", title=title):
+                self.assertEqual(completed.returncode, 0, completed.stderr)
+                result = json.loads(completed.stdout)
+                self.assertEqual(result["markdown_refresh"]["reason"], "source_outside_folder")
+                self.assertIn("old", [line["text"] for line in result["lines"]])
+        for secret, completed in catalog_search.items():
+            with self.subTest(command="catalog-only search", secret=secret):
+                self.assertEqual(completed.returncode, 0, completed.stderr)
+                self.assertEqual(json.loads(completed.stdout)["hits"], [])
+        for title, completed in hydrated.items():
+            with self.subTest(command="read --hydrate", title=title):
+                self.assertEqual(completed.returncode, 2)
+                self.assertIn("resolves outside the Markdown folder", completed.stderr)
+        self.assertEqual(chunk.returncode, 0, chunk.stderr)
+        skipped = {item["source_path"]: item["reason"] for item in json.loads(chunk.stdout)["skipped"]}
+        self.assertEqual(
+            skipped,
+            {"Notes.md": "source_outside_folder", "Sibling.md": "source_outside_folder", "sub/Deep.md": "source_outside_folder"},
+        )
+        self.assertEqual(reconciled.returncode, 2)
+        self.assertIn("resolves outside the output folder", reconciled.stderr)
+        self.assertEqual(reconcile_events, [])
+        self.assertEqual(outside_after_reconcile, "# Notes\nOUTSIDE-FILE\n")
+        self.assertEqual(reconciled_sibling.returncode, 2)
+        self.assertIn("resolves outside the output folder", reconciled_sibling.stderr)
+        self.assertNotIn("OUTSIDE-SIBLING", sibling_store_text)
+        for secret in secrets:
+            with self.subTest(store="after reads", secret=secret):
+                self.assertNotIn(secret, refresh_store_text)
+                self.assertNotIn(secret, catalog_store_text)
+                self.assertNotIn(secret, reconcile_store_text)
+
+    def test_reconcile_markdown_adopts_nothing_when_a_file_or_the_log_leads_out_of_the_folder(self):
+        # reconcile-markdown first checks every file it will adopt, then adopts them one by one.
+        # A.md is a real edit that sorts before the symlink, and log.md (the semantic log page)
+        # gets a new section only through a symlink to outside: nothing may be adopted.
+        def grasp(store_path: Path, *args: str) -> subprocess.CompletedProcess:
+            return subprocess.run(
+                [sys.executable, "-m", "grasp", "--store", str(store_path), "--project", "vault", *args],
+                text=True,
+                capture_output=True,
+            )
+
+        def events_and_text(store_path: Path) -> tuple[list[str], str]:
+            connection = sqlite3.connect(store_path)
+            try:
+                events = [row[0] for row in connection.execute("SELECT event_type FROM events")]
+                text = "\n".join(row[0] for row in connection.execute("SELECT text FROM lines"))
+            finally:
+                connection.close()
+            return events, text
+
+        results = {}
+        with tempfile.TemporaryDirectory() as tmpdir:
+            try:
+                Path(tmpdir, "probe").symlink_to("missing")
+            except (OSError, NotImplementedError) as error:
+                self.skipTest(f"symlink unavailable: {error}")
+            for case in ("page", "log"):
+                case_dir = Path(tmpdir) / case
+                root = case_dir / "vault"
+                outside = case_dir / "outside"
+                root.mkdir(parents=True)
+                outside.mkdir()
+                (root / "A.md").write_text("# A\nold\n", encoding="utf-8")
+                (root / "Notes.md").write_text("# Notes\nold\n", encoding="utf-8")
+                (root / "log.md").write_text("# Log\n\n- see [[Notes]]\n", encoding="utf-8")
+                store_path = case_dir / "store.sqlite"
+                grasp(store_path, "import", "--markdown", str(root)).check_returncode()
+                grasp(store_path, "append-log", "--op", "note", "--summary", "first", "--line", "- x", "--output", str(root), "--no-journal").check_returncode()
+                events_before, _ = events_and_text(store_path)
+                (root / "A.md").write_text("# A\nedited in the vault\n", encoding="utf-8")
+                if case == "page":
+                    (outside / "notes.txt").write_text("# Notes\nOUTSIDE-PAGE\n", encoding="utf-8")
+                    (root / "Notes.md").unlink()
+                    (root / "Notes.md").symlink_to(Path("..") / "outside" / "notes.txt")
+                else:
+                    log_text = (root / "log.md").read_text(encoding="utf-8")
+                    (outside / "log.txt").write_text(log_text + "\n## [2026-12-01 00:00] note | OUTSIDE-LOG\n- OUTSIDE-LOG-BODY\n", encoding="utf-8")
+                    (root / "log.md").unlink()
+                    (root / "log.md").symlink_to(Path("..") / "outside" / "log.txt")
+                completed = grasp(store_path, "reconcile-markdown", "--output", str(root), "--no-journal")
+                events_after, text = events_and_text(store_path)
+                results[case] = (completed, events_before, events_after, text)
+
+        for case, (completed, events_before, events_after, text) in results.items():
+            with self.subTest(case=case):
+                self.assertEqual(completed.returncode, 2, completed.stdout + completed.stderr)
+                self.assertIn("resolves outside the output folder", completed.stderr)
+                self.assertEqual(events_after, events_before)
+                self.assertNotIn("OUTSIDE", text)
+                self.assertNotIn("edited in the vault", text)
+
+    def test_replay_journal_does_not_write_through_symlink_outside_output_folder(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            root = Path(tmpdir) / "vault"
+            (root / "sub").mkdir(parents=True)
+            (root / "Notes.md").write_text("# Notes\nfrom journal\n- [[Deep]]\n", encoding="utf-8")
+            (root / "sub" / "Deep.md").write_text("# Deep\nfrom journal\n", encoding="utf-8")
+            journal = Path(tmpdir) / "events.jsonl"
+            store_path = Path(tmpdir) / "store.sqlite"
+            subprocess.run(
+                [sys.executable, "-m", "grasp", "--store", str(store_path), "adopt-markdown", str(root), "--journal", str(journal)],
+                check=True,
+                text=True,
+                capture_output=True,
+            )
+            results = {}
+            for case, target in {"outside": "outside", "sibling folder with the same name prefix": "replay-private"}.items():
+                case_dir = Path(tmpdir) / case.replace(" ", "-")
+                output = case_dir / "replay"
+                outside = case_dir / target
+                output.mkdir(parents=True)
+                outside.mkdir()
+                victim = outside / "victim.txt"
+                victim.write_text("ORIGINAL\n", encoding="utf-8")
+                try:
+                    (output / "Notes.md").symlink_to(Path("..") / target / "victim.txt")
+                except (OSError, NotImplementedError) as error:
+                    self.skipTest(f"symlink unavailable: {error}")
+                completed = subprocess.run(
+                    [sys.executable, "-m", "grasp", "replay-journal", "--journal", str(journal), "--output", str(output)],
+                    text=True,
+                    capture_output=True,
+                )
+                results[case] = (completed, victim.read_text(encoding="utf-8"), sorted(path.name for path in outside.iterdir()), sorted(path.name for path in output.iterdir()))
+            # A directory in the output folder is a symlink to outside, and the file in it does
+            # not exist yet: replay must not create it there, and writes no file before refusing.
+            case_dir = Path(tmpdir) / "symlinked-directory"
+            output = case_dir / "replay"
+            outside = case_dir / "outside"
+            output.mkdir(parents=True)
+            outside.mkdir()
+            (outside / "victim.txt").write_text("ORIGINAL\n", encoding="utf-8")
+            (output / "sub").symlink_to(Path("..") / "outside", target_is_directory=True)
+            completed = subprocess.run(
+                [sys.executable, "-m", "grasp", "replay-journal", "--journal", str(journal), "--output", str(output)],
+                text=True,
+                capture_output=True,
+            )
+            results["symlinked directory"] = (
+                completed,
+                (outside / "victim.txt").read_text(encoding="utf-8"),
+                sorted(path.name for path in outside.iterdir()),
+                sorted(path.name for path in output.iterdir()),
+            )
+
+        for case, (completed, victim_text, outside_files, output_files) in results.items():
+            with self.subTest(case=case):
+                self.assertEqual(completed.returncode, 2, completed.stderr)
+                self.assertIn("resolves outside the output folder", completed.stderr)
+                self.assertEqual(victim_text, "ORIGINAL\n")
+                self.assertEqual(outside_files, ["victim.txt"])
+                self.assertNotIn("Notes.md", output_files if case == "symlinked directory" else [])
+
+    def test_markdown_files_are_not_removed_through_symlinks_out_of_the_folder(self):
+        # rename-page removes the old file and reverting a page_create removes the created file.
+        # After the write, the file's parent directory is replaced by a symlink to outside: the
+        # file outside must stay. rename-page reverts the store and leaves no new file; a revert
+        # commits the store first by design and reports that the projection was not updated.
+        def grasp(store_path: Path, *args: str) -> subprocess.CompletedProcess:
+            return subprocess.run(
+                [sys.executable, "-m", "grasp", "--json", "--store", str(store_path), "--project", "vault", *args],
+                text=True,
+                capture_output=True,
+            )
+
+        def swap_sub_to_outside(case_dir: Path, root: Path, name: str) -> Path:
+            outside = case_dir / "outside" / "sub"
+            outside.mkdir(parents=True)
+            victim = outside / name
+            victim.write_text("OUTSIDE\n", encoding="utf-8")
+            for child in (root / "sub").iterdir():
+                child.unlink()
+            (root / "sub").rmdir()
+            (root / "sub").symlink_to(Path("..") / "outside" / "sub", target_is_directory=True)
+            return victim
+
+        def titles(store_path: Path) -> list[str]:
+            connection = sqlite3.connect(store_path)
+            try:
+                return sorted(row[0] for row in connection.execute("SELECT title FROM pages"))
+            finally:
+                connection.close()
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            try:
+                Path(tmpdir, "probe").symlink_to("missing")
+            except (OSError, NotImplementedError) as error:
+                self.skipTest(f"symlink unavailable: {error}")
+            case = Path(tmpdir) / "rename"
+            root = case / "vault"
+            (root / "sub").mkdir(parents=True)
+            (root / "sub" / "Old.md").write_text("# Old\nbody\n", encoding="utf-8")
+            (root / "A.md").write_text("# A\n- [[Old]]\n", encoding="utf-8")
+            rename_store = case / "store.sqlite"
+            grasp(rename_store, "import", "--markdown", str(root)).check_returncode()
+            rename_victim = swap_sub_to_outside(case, root, "Old.md")
+            renamed = grasp(rename_store, "rename-page", "Old", "New", "--new-path", "New.md", "--output", str(root), "--no-journal")
+            rename_files = sorted(path.name for path in root.iterdir())
+
+            case = Path(tmpdir) / "revert"
+            root = case / "vault"
+            root.mkdir(parents=True)
+            (root / "A.md").write_text("# A\nbody\n", encoding="utf-8")
+            revert_store = case / "store.sqlite"
+            grasp(revert_store, "import", "--markdown", str(root)).check_returncode()
+            created = grasp(revert_store, "write-page", "Created", "--create", "--path", "sub/Created.md", "--line", "# Created", "--output", str(root), "--no-journal")
+            created.check_returncode()
+            revert_victim = swap_sub_to_outside(case, root, "Created.md")
+            reverted = grasp(revert_store, "revert-event", json.loads(created.stdout)["event_id"], "--output", str(root), "--no-journal")
+
+            results = {
+                "rename-page": (renamed, rename_victim.read_text(encoding="utf-8"), titles(rename_store)),
+                "revert-event of page_create": (reverted, revert_victim.read_text(encoding="utf-8"), titles(revert_store)),
+            }
+        for case, (completed, victim_text, page_titles) in results.items():
+            with self.subTest(case=case):
+                self.assertEqual(completed.returncode, 2, completed.stderr)
+                self.assertIn("resolves outside the output folder", completed.stderr)
+                self.assertEqual(victim_text, "OUTSIDE\n")
+        self.assertEqual(results["rename-page"][2], ["A", "Old"])
+        self.assertIn("store was reverted with event", results["rename-page"][0].stderr)
+        self.assertEqual(rename_files, ["A.md", "sub"])
+        self.assertEqual(results["revert-event of page_create"][2], ["A"])
+        self.assertIn("store remains reverted", results["revert-event of page_create"][0].stderr)
+        # The revert stops while checking the files to remove, before exporting anything.
+        self.assertIn('"phase": "preflight_obsolete_projection_removal"', results["revert-event of page_create"][0].stderr)
+
+    def test_symlinks_into_hidden_folders_are_not_followed(self):
+        # A vault is often a git repository (and an Obsidian vault has .obsidian/). Listing the
+        # folder skips hidden folders; a symlink must not reach them either, for reads and writes.
+        # A path that names a hidden folder itself (no symlink) can still be written.
+        with tempfile.TemporaryDirectory() as tmpdir:
+            try:
+                Path(tmpdir, "probe").symlink_to("missing")
+            except (OSError, NotImplementedError) as error:
+                self.skipTest(f"symlink unavailable: {error}")
+            root = Path(tmpdir) / "vault"
+            (root / ".git").mkdir(parents=True)
+            (root / ".git" / "config").write_text("[remote]\nurl = https://TOKEN-IN-GIT-CONFIG@example.invalid/x\n", encoding="utf-8")
+            (root / ".obsidian").mkdir()
+            (root / ".obsidian" / "notes.md").write_text("# Notes\nPLUGIN-SECRET\n", encoding="utf-8")
+            (root / "Setup.md").symlink_to(Path(".git") / "config")
+            (root / "Notes.md").write_text("# Notes\nold\n", encoding="utf-8")
+            store_path = Path(tmpdir) / "store.sqlite"
+            base = [sys.executable, "-m", "grasp", "--json", "--store", str(store_path), "--project", "vault"]
+
+            def run(*args: str) -> subprocess.CompletedProcess:
+                return subprocess.run([*base, *args], text=True, capture_output=True)
+
+            imported = run("import", "--markdown", str(root))
+            search = run("search", "TOKEN-IN-GIT-CONFIG")
+            (root / "Notes.md").unlink()
+            (root / "Notes.md").symlink_to(Path(".obsidian") / "notes.md")
+            refreshed = run("read", "Notes", "--refresh")
+            written = run("write-page", "Notes", "--line", "# Notes", "--line", "replaced", "--output", str(root), "--no-journal")
+            plugin_text = (root / ".obsidian" / "notes.md").read_text(encoding="utf-8")
+            # write-page exports every changed projection file; put Notes.md back first.
+            (root / "Notes.md").unlink()
+            (root / "Notes.md").write_text("# Notes\nold\n", encoding="utf-8")
+            drafted = run("write-page", "Draft", "--create", "--path", ".drafts/Draft.md", "--line", "# Draft", "--output", str(root), "--no-journal")
+            draft_exists = (root / ".drafts" / "Draft.md").is_file()
+
+        self.assertEqual(imported.returncode, 0, imported.stderr)
+        self.assertEqual(json.loads(search.stdout)["hits"], [])
+        self.assertEqual(json.loads(refreshed.stdout)["markdown_refresh"]["reason"], "source_outside_folder")
+        self.assertNotIn("PLUGIN-SECRET", refreshed.stdout)
+        self.assertEqual(written.returncode, 2, written.stderr)
+        self.assertIn("into a hidden folder", written.stderr)
+        self.assertEqual(plugin_text, "# Notes\nPLUGIN-SECRET\n")
+        self.assertEqual(drafted.returncode, 0, drafted.stderr)
+        self.assertTrue(draft_exists)
+
+    def test_symlinks_into_hidden_folders_are_not_followed_when_nested(self):
+        # The hidden part may be below an ordinary folder: a vault can hold a nested git
+        # repository (a submodule or a cloned plugin) with its own .git/ and .obsidian/.
+        with tempfile.TemporaryDirectory() as tmpdir:
+            try:
+                Path(tmpdir, "probe").symlink_to("missing")
+            except (OSError, NotImplementedError) as error:
+                self.skipTest(f"symlink unavailable: {error}")
+            root = Path(tmpdir) / "vault"
+            (root / "sub" / ".git").mkdir(parents=True)
+            (root / "sub" / ".git" / "config").write_text("[remote]\nurl = https://TOKEN-IN-NESTED-GIT-CONFIG@example.invalid/x\n", encoding="utf-8")
+            (root / "sub" / ".obsidian").mkdir()
+            (root / "sub" / ".obsidian" / "notes.md").write_text("# Notes\nNESTED-PLUGIN-SECRET\n", encoding="utf-8")
+            (root / "Setup.md").symlink_to(Path("sub") / ".git" / "config")
+            (root / "Notes.md").write_text("# Notes\nold\n", encoding="utf-8")
+            store_path = Path(tmpdir) / "store.sqlite"
+            base = [sys.executable, "-m", "grasp", "--json", "--store", str(store_path), "--project", "vault"]
+
+            def run(*args: str) -> subprocess.CompletedProcess:
+                return subprocess.run([*base, *args], text=True, capture_output=True)
+
+            imported = run("import", "--markdown", str(root))
+            search = run("search", "TOKEN-IN-NESTED-GIT-CONFIG")
+            (root / "Notes.md").unlink()
+            (root / "Notes.md").symlink_to(Path("sub") / ".obsidian" / "notes.md")
+            refreshed = run("read", "Notes", "--refresh")
+            written = run("write-page", "Notes", "--line", "# Notes", "--line", "replaced", "--output", str(root), "--no-journal")
+            plugin_text = (root / "sub" / ".obsidian" / "notes.md").read_text(encoding="utf-8")
+
+        self.assertEqual(imported.returncode, 0, imported.stderr)
+        self.assertEqual(json.loads(search.stdout)["hits"], [])
+        self.assertEqual(json.loads(refreshed.stdout)["markdown_refresh"]["reason"], "source_outside_folder")
+        self.assertNotIn("NESTED-PLUGIN-SECRET", refreshed.stdout)
+        self.assertEqual(written.returncode, 2, written.stderr)
+        self.assertIn("into a hidden folder", written.stderr)
+        self.assertEqual(plugin_text, "# Notes\nNESTED-PLUGIN-SECRET\n")
+
     def test_write_page_replaces_by_page_id_and_source_path(self):
         with tempfile.TemporaryDirectory() as tmpdir:
             root = Path(tmpdir) / "wiki"
