@@ -11,7 +11,7 @@ from typing import Any, Callable, Protocol
 from urllib.parse import quote, unquote, urlparse, urlunparse
 
 from .cosense import normalize_title, parse_cosense_links
-from .sqlite_store import SQLiteStore, parse_cosense_time
+from .sqlite_store import SQLiteStore, cosense_sync_verified_through_key, parse_cosense_time
 
 
 class CosenseClient(Protocol):
@@ -236,24 +236,34 @@ def sync_from_cosense(
         )
 
     local_manifest = store.cosense_project_page_manifest()
+    verified_through = store.cosense_sync_verified_through()
     if full_reconcile:
         manifest = list_full_page_manifest(client, project_url, batch_size=batch_size)
         inspected = len(manifest["pages"])
         reconcile = reconcile_full_manifest(local_manifest, manifest["pages"])
         changed_metadata = reconcile["changed_metadata"]
         stopped_at = None
+        listed_updated_max = max_listed_updated(manifest["pages"])
+        scan_finished = True
     else:
-        inspected, changed_metadata, stopped_at = changed_recent_metadata(
+        recent = changed_recent_metadata(
             client,
             project_url,
             local_manifest=local_manifest,
             limit=limit,
             batch_size=batch_size,
+            verified_through=verified_through,
         )
+        inspected = recent.inspected
+        changed_metadata = recent.changed_metadata
+        stopped_at = recent.stopped_at
+        listed_updated_max = recent.listed_updated_max
+        scan_finished = recent.scan_finished
         manifest = {"pages": [], "count": None, "projectName": None}
         reconcile = empty_manifest_reconcile()
 
-    # Recent sync stops scanning at the first unchanged page in updated-desc order.
+    # Recent sync stops scanning at the first unchanged page in updated-desc order
+    # that is older than the verified-through point (see changed_recent_metadata).
     # Fetch and commit the oldest change first, so a run that is interrupted leaves
     # only a contiguous block of the oldest changes committed: the next run still sees
     # every uncommitted (newer) change above its stop point and resumes from there.
@@ -308,6 +318,14 @@ def sync_from_cosense(
             flush_pending()
             raise
         flush_pending()
+        if interruption is None and scan_finished and (full_reconcile or verified_through is not None):
+            # Every hosted page listed at or above the stop point was compared, and every
+            # changed one was fetched. A page edited after it was listed gets an
+            # `updated` at or above the newest listed time, so it stays above the new
+            # point. Recent sync on a store with no point keeps the old stop rule and
+            # cannot vouch for older pages, so only a full reconcile records the first one.
+            verified_through = max(verified_through or 0, listed_updated_max)
+            store.set_metadata({cosense_sync_verified_through_key(store._require_project()): str(verified_through)})
         if full_reconcile and interruption is None:
             reconcile["tombstoned_pages"] = store.tombstone_cosense_pages(
                 [page["id"] for page in reconcile["deleted_pages"] if page.get("id")],
@@ -322,7 +340,7 @@ def sync_from_cosense(
                 "last_sync_manifest_count": str(manifest.get("count") or len(manifest["pages"])),
                 "last_sync_deleted": str(len(reconcile["tombstoned_pages"])),
                 "last_sync_renamed": str(len(reconcile["renamed_pages"])),
-                "last_sync_complete": "false" if interruption is not None else "true",
+                "last_sync_complete": "true" if interruption is None and scan_finished else "false",
                 "last_sync_committed": str(committed_count),
             }
         )
@@ -343,6 +361,20 @@ def sync_from_cosense(
             committed=committed_count,
             full_reconcile=full_reconcile,
         )
+    elif not scan_finished:
+        diagnostic = sync_limit_reached_diagnostic(limit=limit, inspected=inspected)
+    elif not full_reconcile and verified_through is None:
+        diagnostic = {
+            "type": "sync_without_verified_point",
+            "severity": "info",
+            "message": (
+                "This store has no verified-through point, so recent sync stopped at the first unchanged page. "
+                "An older changed page below it can be missed."
+            ),
+            "next_actions": [
+                "Run sync with --full-reconcile once. It records the point, and later recent syncs scan down to it.",
+            ],
+        }
 
     return sync_result(
         project_url=project_url,
@@ -360,8 +392,9 @@ def sync_from_cosense(
         tombstoned_pages=reconcile["tombstoned_pages"],
         hosted_line_ids_seen=hosted_line_ids_seen,
         diagnostic=diagnostic,
-        complete=interruption is None,
+        complete=interruption is None and scan_finished,
         interrupted=interruption,
+        verified_through=verified_through,
         commit_every=commit_every,
         fetch_order="manifest" if full_reconcile else "oldest-first",
         retries=retries,
@@ -373,6 +406,21 @@ def count_values(values: Any) -> dict[str, int]:
     for value in values:
         counts[value] = counts.get(value, 0) + 1
     return counts
+
+
+def sync_limit_reached_diagnostic(*, limit: int, inspected: int) -> dict[str, Any]:
+    return {
+        "type": "sync_limit_reached",
+        "severity": "warning",
+        "message": (
+            f"recent sync inspected {inspected} page(s) and reached --limit {limit} before the point it had "
+            "verified last time; older changed pages may remain"
+        ),
+        "next_actions": [
+            "Rerun with a larger --limit. The next run scans from the newest page again, down to the same point.",
+            "Or run sync with --full-reconcile.",
+        ],
+    }
 
 
 def sync_interrupted_diagnostic(
@@ -763,6 +811,21 @@ def sync_boundary_diagnostic(store: SQLiteStore) -> dict[str, Any] | None:
     }
 
 
+@dataclass
+class RecentScan:
+    inspected: int
+    changed_metadata: list[dict[str, Any]]
+    stopped_at: dict[str, Any] | None
+    listed_updated_max: int
+    # True when the scan reached its stop point or the end of the hosted list;
+    # False when --limit cut it off first.
+    scan_finished: bool
+
+
+def max_listed_updated(pages: list[dict[str, Any]]) -> int:
+    return max([0, *((parse_cosense_time(page.get("updated")) or 0) for page in pages)])
+
+
 def changed_recent_metadata(
     client: CosenseClient,
     project_url: str,
@@ -770,17 +833,33 @@ def changed_recent_metadata(
     local_manifest: dict[str, dict[str, Any]],
     limit: int,
     batch_size: int,
-) -> tuple[int, list[dict[str, Any]], dict[str, Any] | None]:
+    verified_through: int | None = None,
+) -> RecentScan:
+    """Scan hosted pages newest first and collect the ones that differ locally.
+
+    The scan stops at an unchanged, unpinned page whose `updated` is at or below
+    `verified_through`: every page at or below that point was compared by an earlier
+    import or finished sync, and a page edited since then has a newer `updated`.
+    Stopping at the first unchanged page instead misses an older change below a newer
+    page that is already up to date (a run cut off by --limit, an interrupted full
+    reconcile, a page edited while a full reconcile was reading). Known limit: a page
+    edited after the last listing but within the same second as the point, and listed
+    below an unchanged page of that second, is not reached. With no point (a store
+    from before it was recorded) the scan keeps stopping at the first unchanged page.
+    """
     inspected = 0
     skip = 0
     changed_by_key: dict[str, dict[str, Any]] = {}
     stopped_at: dict[str, Any] | None = None
+    listed_updated_max = 0
+    reached_end = False
 
     while inspected < limit:
         current_limit = min(batch_size, limit - inspected)
         result = client.list_pages(project_url, sort="updated", limit=current_limit, skip=skip)
         pages = result.get("pages") or []
         if not pages:
+            reached_end = True
             break
 
         for page in pages:
@@ -789,6 +868,8 @@ def changed_recent_metadata(
             local_page = local_manifest.get(page_id) if page_id else None
             reasons = sync_change_reasons(page, local_page)
             pin = int(page.get("pin") or 0)
+            remote_updated = parse_cosense_time(page.get("updated")) or 0
+            listed_updated_max = max(listed_updated_max, remote_updated)
 
             if reasons:
                 add_changed_metadata(changed_by_key, page, reasons=reasons, local_page=local_page)
@@ -796,7 +877,8 @@ def changed_recent_metadata(
                     break
                 continue
 
-            if local_page is not None and pin <= 0:
+            at_or_below_point = verified_through is None or remote_updated <= verified_through
+            if local_page is not None and pin <= 0 and at_or_below_point:
                 stopped_at = {
                     "id": page_id,
                     "title": page.get("title"),
@@ -811,7 +893,18 @@ def changed_recent_metadata(
             break
         skip += len(pages)
 
-    return inspected, list(changed_by_key.values()), stopped_at
+    if not reached_end and stopped_at is None and inspected >= limit:
+        # The last allowed page may also have been the last hosted page; ask once more.
+        probe = client.list_pages(project_url, sort="updated", limit=1, skip=inspected)
+        reached_end = not (probe.get("pages") or [])
+
+    return RecentScan(
+        inspected=inspected,
+        changed_metadata=list(changed_by_key.values()),
+        stopped_at=stopped_at,
+        listed_updated_max=listed_updated_max,
+        scan_finished=stopped_at is not None or reached_end,
+    )
 
 
 def list_full_page_manifest(
@@ -992,6 +1085,7 @@ def sync_result(
     commit_every: int | None = None,
     fetch_order: str | None = None,
     retries: dict[str, Any] | None = None,
+    verified_through: int | None = None,
 ) -> dict[str, Any]:
     missing_local_pages = missing_local_pages or []
     renamed_pages = renamed_pages or []
@@ -1022,6 +1116,7 @@ def sync_result(
         "fetch_order": fetch_order,
         "interrupted": interrupted,
         "retries": retries,
+        "verified_through": verified_through,
         "line_id_policy": line_id_policy(),
         "diagnostic": diagnostic,
     }

@@ -480,6 +480,10 @@ def require_project_events_unchanged(
     )
 
 
+def cosense_sync_verified_through_key(project: str) -> str:
+    return f"project.{project}.cosense_sync_verified_through"
+
+
 def import_export_to_sqlite(
     export_path: str | Path,
     store_path: str | Path,
@@ -597,6 +601,16 @@ def import_export_to_sqlite(
                     "last_imported_at": str(int(time.time())),
                     f"project.{project}.source_type": "cosense",
                     f"project.{project}.title_aliases": "{}",
+                    # An export is a whole-project snapshot: every page edited after it
+                    # has a hosted `updated` at or above this point (see sync_from_cosense).
+                    cosense_sync_verified_through_key(project): str(
+                        max(
+                            [
+                                _int_or_none(source.exported) or 0,
+                                *(_int_or_none(page.updated) or 0 for page in source.pages),
+                            ]
+                        )
+                    ),
                 },
             )
     finally:
@@ -3603,6 +3617,16 @@ class SQLiteStore:
 
     def schema_ok(self) -> bool:
         return self.schema_version() == SCHEMA_VERSION
+
+    def cosense_sync_verified_through(self, project: str | None = None) -> int | None:
+        """The hosted `updated` time below which recent sync may stop scanning.
+
+        Every hosted page whose `updated` is below this point was compared with the
+        local mirror by an import or a finished sync. None when no import or finished
+        sync has recorded it (stores from before it was recorded).
+        """
+        project = self._require_project(project)
+        return _int_or_none(self.metadata().get(cosense_sync_verified_through_key(project)))
 
     def set_metadata(self, values: dict[str, str]) -> None:
         with self.connection:

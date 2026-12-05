@@ -1471,7 +1471,9 @@ class ResumableSyncTests(unittest.TestCase):
                 resumed = ResumableSyncClient()
                 result = sync_from_cosense(store, "https://scrapbox.io/fixture/", client=resumed, limit=10)
                 self.assertTrue(result["complete"])
-                self.assertEqual(result["stopped_at"]["title"], "N3")
+                # N4 and N3 are already committed but newer than the point the import
+                # verified, so the scan passes them and stops at B, the newest export page.
+                self.assertEqual(result["stopped_at"]["title"], "B")
                 self.assertEqual(resumed.read_titles, ["N2", "N1"])
                 for title in ResumableSyncClient.TITLES:
                     self.assertIsNotNone(store.resolve_page(title))
