@@ -16,7 +16,7 @@ import sys
 import tempfile
 import time
 from textwrap import dedent
-from typing import Any
+from typing import Any, TypedDict
 
 from . import __version__
 from .cosense import normalize_title
@@ -1715,13 +1715,20 @@ def build_parser() -> argparse.ArgumentParser:
             "Global --store selects the local store to update.",
             "sync is for full hosted mirrors. Partial acquisition namespaces should be refreshed by rerunning acquire with the same criteria.",
             "Hosted lines[].id is stored separately as lines.external_line_id and is never mixed into local lines.line_id.",
-            "Changed pages are fetched oldest change first and committed every --commit-every pages. If a read still fails after the retry budget (HTTP 429 / 5xx), sync keeps the committed pages, returns complete=false with a sync_interrupted diagnostic, and exits 1; rerunning resumes from the oldest uncommitted change.",
+            "Sync checks list-page descriptions for rewritten text. When a page is renamed, it also checks local links for sources outside the preview or recent scan.",
+            "For an allowed sync, complete=true means the selected scan and its planned work finished. "
+            "Dry runs only plan changes. Recent sync leaves deletions unchecked. Full reconciliation compares "
+            "list metadata and reads selected bodies at different times.",
+            "Sources found only through a rename are fetched first. Listed changes follow in oldest-first order for recent sync or manifest order for full reconciliation. Each batch of --commit-every fetched pages is saved. If a read still fails after the retry budget (HTTP 429 / 5xx), sync keeps the committed pages, returns complete=false with a sync_interrupted diagnostic, and exits 1. Rerunning resumes outstanding changes.",
             "Retry waits use exponential backoff (GRASP_COSENSE_MAX_RETRIES / GRASP_COSENSE_RETRY_BASE_SECONDS / GRASP_COSENSE_RETRY_MAX_SECONDS), and honor a Retry-After hint if the cosense CLI prints one (capped by GRASP_COSENSE_RETRY_AFTER_MAX_SECONDS).",
         ],
     )
     sync_parser.add_argument("project_url", help="Hosted Cosense/Scrapbox project URL, e.g. https://scrapbox.io/nishio/.")
     sync_parser.add_argument("--limit", type=int, default=100, help="Maximum listPages entries to inspect.")
-    sync_parser.add_argument("--batch-size", type=int, default=100, help="listPages page size.")
+    sync_parser.add_argument(
+        "--batch-size", type=int, default=100,
+        help="Maximum entries per listPages response. Confirming deletions requires all hosted IDs in one counted response.",
+    )
     sync_parser.add_argument("--cosense-command", default="cosense", help="cosense CLI binary.")
     sync_parser.add_argument("--dry-run", action="store_true", help="List changed pages without fetching/upserting them.")
     sync_parser.add_argument("--full-reconcile", action="store_true", help="Walk the full hosted manifest and reconcile missing, renamed, and deleted pages.")
@@ -2290,7 +2297,7 @@ def log_entry_content_fingerprint(payload: dict[str, Any]) -> str:
 
 
 def is_log_entry_file(frontmatter_values: dict[str, list[tuple[str, int]]]) -> bool:
-    candidates = []
+    candidates: list[str] = []
     for key in ("type", "role", "graph_role", "layer"):
         candidates.extend(value for value, _ in frontmatter_values.get(key, []))
     return any(normalize_log_frontmatter_token(value) == "log_entry" for value in candidates)
@@ -3131,7 +3138,7 @@ def try_claim_page_once(
     store: SQLiteStore,
     args: argparse.Namespace,
     *,
-    metadata: dict[str, str],
+    metadata: EventMetadata,
     session_id: str,
 ) -> tuple[dict[str, Any] | None, list[dict[str, Any]], dict[str, str] | None]:
     target: dict[str, str] | None = None
@@ -3275,8 +3282,8 @@ def current_page_claims(
     for event in store.events(project=store._selected_project_or_none(), limit=None):
         event_type = str(event.get("event_type") or "")
         if event_type == "page_claim":
-            claim = page_claim_from_event(event, now=now)
-            claims_by_id[claim["claim_event_id"]] = claim
+            new_claim = page_claim_from_event(event, now=now)
+            claims_by_id[new_claim["claim_event_id"]] = new_claim
         elif event_type == "page_claim_release":
             payload = event.get("payload") or {}
             claim_event_id = str(payload.get("claim_event_id") or "")
@@ -3566,7 +3573,12 @@ def guard_projection_overwrite_before_export(output: Path, preview: dict[str, An
     )
 
 
-def event_metadata(args: argparse.Namespace) -> dict[str, str]:
+class EventMetadata(TypedDict):
+    actor: str
+    session_id: str
+
+
+def event_metadata(args: argparse.Namespace) -> EventMetadata:
     return {
         "actor": str(getattr(args, "actor", "") or "").strip(),
         "session_id": str(getattr(args, "session_id", "") or "").strip(),
@@ -3894,9 +3906,9 @@ def run_reconcile_markdown(store: SQLiteStore, args: argparse.Namespace) -> dict
     log_sections = []
     log_current_differs = False
     if semantic_log_before is not None:
-        log_target = _safe_replay_output_path(args.output, log_source_path)
-        if log_target.exists() and not log_target.is_dir():
-            current_log_text = log_target.read_text(encoding="utf-8")
+        log_path = _safe_replay_output_path(args.output, log_source_path)
+        if log_path.exists() and not log_path.is_dir():
+            current_log_text = log_path.read_text(encoding="utf-8")
             log_current_differs = current_log_text != semantic_log_before["text"]
             if log_current_differs:
                 log_sections = missing_log_sections(
@@ -6119,8 +6131,8 @@ def version_bump_revert_plan(
 
     candidates: list[dict[str, Any]] = []
     for event in window_events:
-        event_versions = set(versions_by_event_id.get(str(event.get("event_id") or ""), []))
-        if not event_versions & plan_version_set:
+        event_versions = versions_by_event_id.get(str(event.get("event_id") or ""), [])
+        if plan_version_set.isdisjoint(event_versions):
             excluded_events.append(
                 revert_plan_event_summary(
                     event,
@@ -8015,19 +8027,19 @@ def main(argv: list[str] | None = None) -> int:
         return 0
 
     if args.command in {"log-records", "history"}:
-        store: SQLiteStore | None = None
+        history_store: SQLiteStore | None = None
         try:
             if args.store.exists():
-                store = SQLiteStore(args.store, project=args.project, for_write=False)
-                if not store.schema_ok():
-                    store.close()
-                    store = None
-            result = run_log_records(args, store=store)
+                history_store = SQLiteStore(args.store, project=args.project, for_write=False)
+                if not history_store.schema_ok():
+                    history_store.close()
+                    history_store = None
+            result = run_log_records(args, store=history_store)
         except ValueError as error:
             parser.error(str(error))
         finally:
-            if store is not None:
-                store.close()
+            if history_store is not None:
+                history_store.close()
         emit_result(args, result)
         return 0
 
@@ -8051,7 +8063,8 @@ def main(argv: list[str] | None = None) -> int:
         )
         or idle_hydration_requested
     )
-    store: SQLiteStore | None = SQLiteStore(args.store, project=args.project, for_write=store_for_write)
+    store: SQLiteStore | None
+    store = SQLiteStore(args.store, project=args.project, for_write=store_for_write)
     try:
         if args.command in {"images", "cards"} and not store.schema_ok():
             parser.error("media browsing requires a current-schema store; refusing automatic source-store recovery")
@@ -9049,7 +9062,7 @@ def run_cross_project_acquire(
                 )
             )
 
-    summary = {
+    summary: dict[str, Any] = {
         "planned_projects": len(projects),
         "attempted_projects": 0,
         "succeeded_projects": 0,
@@ -11302,6 +11315,11 @@ def format_sync(result: dict[str, Any]) -> str:
         f"renamed: {result.get('renamed', 0)}\n",
         f"deleted: {result.get('deleted', 0)}\n",
     ]
+    if result.get("sync_allowed", True):
+        if result.get("mode") == "full-reconcile":
+            parts.append("scope: full hosted page list, with body reads selected by metadata and rename checks\n")
+        else:
+            parts.append("scope: recent updates within the inspection limit, with remote deletions unchecked\n")
     retries = result.get("retries")
     if retries and retries.get("count"):
         parts.append(f"retries: {retries['count']} (waited {retries.get('waited_seconds')}s)\n")

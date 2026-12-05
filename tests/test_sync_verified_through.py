@@ -87,7 +87,7 @@ class SyncVerifiedThroughTests(unittest.TestCase):
 
         cut = self.sync(limit=1)
         self.assertFalse(cut["complete"])
-        self.assertEqual(cut["diagnostic"]["type"], "sync_limit_reached")
+        self.assertEqual(cut["diagnostic"]["type"], "recent_sync_limit_reached")
         self.assertEqual(self.store.cosense_sync_verified_through(), 0)
 
         result = self.sync(limit=100)

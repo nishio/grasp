@@ -647,7 +647,7 @@ def first_frontmatter_value(values: dict[str, list[tuple[str, int]]], key: str) 
 
 
 def frontmatter_graph_role(values: dict[str, list[tuple[str, int]]]) -> str:
-    candidates = []
+    candidates: list[str] = []
     for key in ("graph_role", "role", "layer"):
         candidates.extend(value for value, _ in values.get(key, []))
     candidates.extend(value for value, _ in values.get("type", []))
@@ -870,8 +870,8 @@ def parse_markdown_line_link_targets(
         if start + 1 >= len(text) or text[start + 1] != "[":
             inline_link = markdown_inline_link_target_at(text, start)
             if inline_link is not None:
-                target, end = inline_link
-                links.append(target)
+                inline_target, end = inline_link
+                links.append(inline_target)
                 index = end
                 continue
             index += 1
@@ -933,7 +933,7 @@ def markdown_wikilink_link_target(content: str) -> MarkdownLinkTarget | None:
     title = markdown_path_link_target(path_part) if path_part.strip() else ""
     if not title and not fragment:
         return None
-    return MarkdownLinkTarget(title=title, fragment=fragment or None)
+    return MarkdownLinkTarget(title=title or "", fragment=fragment or None)
 
 
 def markdown_inline_link_target_at(text: str, start: int) -> tuple[MarkdownLinkTarget, int] | None:

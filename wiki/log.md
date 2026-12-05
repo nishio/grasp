@@ -2167,3 +2167,12 @@ Implemented [[gyazo-local-media]]: scan references, reuse local files, bounded f
 - 意味的: 10-07 以降の wiki 変更（11-03 の食い違い修正、11-09 の PR #111 file back と hashtag ドットの判断、11-14 の Cosense 名前正規化、11-20 の 1.14.6 sync 部分コミット、11-30 の log 競合の解き方）を見た。[[cosense-fetch-rate-limit]] の「scope の限界」節の「sync は部分コミットしない」は、同ページ Updates 2026-11-20 で 1.14.5 までの状態と書かれていたが本文に印が無かったので、lint 印で Updates を指した。summary・[[grasp-backlog]]・[[history]] は既に 1.14.6 を反映している。
 - direct Markdown patch fallback: この checkout は galleria の wiki 森の同期用の写し（`pull --ff-only` で追従）で `.grasp/file-back.sqlite` が無い。ここで store を作ると primary の store と別の authority になるので、grasp write-first を使わず Markdown を直接直した。merge する側は primary の store で `reconcile-markdown --dry-run` → reconcile を行うこと。
 - 共有 main に直接 push しない規約に従い、branch に置いた（main への取り込みは人間が決める）。
+## [2026-11-30 22:24] file-back | Cosense 同期の中断・改名・削除を偽サーバーで再現して修正
+- [[grasp-v1-implemented]] に通常同期の再開条件と、全件照合で削除を確定する条件を記録した。同期の完了が指す範囲と再実行の操作は docs/cosense.md を参照。
+
+## [2026-11-30 23:07] file-back | Cosense 同期の点検を反映し、削除の確定条件と旧版からの再開手順を更新
+- [[grasp-v1-implemented]] に、削除候補がある場合の1応答での確認、改名の参照元の再取得、旧版の未完了記録からの全件照合、同一 ID の古い本文を保存しない条件を記録。再現手順は tests/test_review_*.py、利用者向けの操作は docs/cosense.md。
+## [2026-12-05 20:18] file-back | Codex の同期の修正（f-grasp-sync）を main に取り込み、verified_through（#122）と合わせた
+- 11-30 に Codex が複製で作った修正（`fixes` の `8959517`、上の 2 項）を、#122 の入った main に当てた。衝突は `grasp/cosense_cli.py`・`grasp/sqlite_store.py`・`docs/cosense.md`・この log。#122 の「前回確かめた時点まで降りる」通常同期を Codex の版の上に入れ直した
+- 変えた契約: `--limit` に先に達した通常同期は `complete=false`（`recent_sync_limit_reached` を warning に）。Codex の版の「`--limit` を増やしても古い更新に届く保証はない」を消した。盲検の反例のうち limit の再実行と中断した全件照合の後の 2 本の skip を外した。削除・全件照合の時点の一致・同じ時刻と長さの編集の 3 本は skip のまま（nishio の判断、2026-12-05）
+- direct Markdown patch fallback: この checkout に `.grasp/file-back.sqlite` が無いので Markdown を直接直した。merge する側は primary の store で `reconcile-markdown --dry-run` → reconcile を行うこと

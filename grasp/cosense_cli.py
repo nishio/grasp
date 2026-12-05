@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+from functools import partial
 import hashlib
 import json
 import os
@@ -9,9 +10,13 @@ import subprocess
 import time
 from typing import Any, Callable, Protocol
 from urllib.parse import quote, unquote, urlparse, urlunparse
+from uuid import uuid4
 
 from .cosense import normalize_title, parse_cosense_links
-from .sqlite_store import SQLiteStore, cosense_sync_verified_through_key, parse_cosense_time
+from .sqlite_store import (
+    NewerLocalPageError, SQLiteStore, cosense_sync_verified_through_key, cosense_time_precision_seconds,
+    parse_cosense_time, timestamp_definitely_newer,
+)
 
 
 class CosenseClient(Protocol):
@@ -201,6 +206,17 @@ class CosenseCliClient:
             ) from error
 
 
+def has_readable_page_body(page: Any) -> bool:
+    if not isinstance(page, dict):
+        return False
+    if page.get("persistent", True) is False:
+        return True
+    lines = page.get("lines")
+    return isinstance(lines, list) and all(
+        isinstance(line, dict) and isinstance(line.get("text"), str) for line in lines
+    )
+
+
 def sync_from_cosense(
     store: SQLiteStore,
     project_url: str,
@@ -220,7 +236,7 @@ def sync_from_cosense(
     if limit <= 0:
         raise ValueError("--limit must be > 0")
 
-    boundary_diagnostic = sync_boundary_diagnostic(store)
+    boundary_diagnostic = sync_boundary_diagnostic(store, project_url)
     if boundary_diagnostic is not None:
         return sync_result(
             project_url=project_url,
@@ -233,70 +249,186 @@ def sync_from_cosense(
             stopped_at=None,
             diagnostic=boundary_diagnostic,
             sync_allowed=False,
+            complete=boundary_diagnostic["type"] == "partial_acquisition_not_syncable",
         )
 
     local_manifest = store.cosense_project_page_manifest()
+    project = store._require_project()
+    local_page_reader = partial(store.cosense_page_dict_by_id, project)
+    retry_key = f"project.{project}.recent_sync_pending.{canonical_project_url(project_url)}"
+    source_key = retry_key + "#rename-sources"
+    legacy_key = retry_key + "#legacy#missing-page-ids"
+    metadata = store.metadata()
+    retry_plans: dict[str, str] = {}
+    source_plans: dict[str, str] = {}
+    for key, value in metadata.items():
+        prefix, _, run = key.rpartition("#")
+        if not re.fullmatch("[0-9a-f]{32}", run):
+            continue
+        if prefix == retry_key:
+            retry_plans[key] = value
+        elif prefix == source_key:
+            source_plans[key] = value
+    prior_sources = {page_id for plan in source_plans.values() for page_id in json.loads(plan)}
+    legacy_markers = untracked_recent_sync_markers(metadata, store.project_names())
+    if not full_reconcile and (legacy_key in legacy_markers or legacy_key in metadata):
+        return sync_result(
+            project_url=project_url, dry_run=dry_run, full_reconcile=False, inspected=0, changed_metadata=[],
+            updated=0, skipped_nonpersistent=[], stopped_at=None, complete=False,
+            diagnostic={
+                "type": "untracked_incomplete_recent_sync", "severity": "warning",
+                "message": "An interrupted recent sync recorded no page IDs to resume.",
+                "next_actions": ["Run sync --full-reconcile to check the full hosted list."],
+            },
+        )
+    unseen_ids: set[str] = set()
+    pending_ids: set[str] = set()
     verified_through = store.cosense_sync_verified_through()
     if full_reconcile:
         manifest = list_full_page_manifest(client, project_url, batch_size=batch_size)
         inspected = len(manifest["pages"])
-        reconcile = reconcile_full_manifest(local_manifest, manifest["pages"])
+        if manifest["interrupted"]:
+            reconcile = empty_manifest_reconcile()
+        else:
+            reconcile = reconcile_full_manifest(local_manifest, manifest["pages"], local_page_reader=local_page_reader)
         changed_metadata = reconcile["changed_metadata"]
         stopped_at = None
         listed_updated_max = max_listed_updated(manifest["pages"])
         scan_finished = True
     else:
-        recent = changed_recent_metadata(
+        unseen_ids = prior_sources | {page_id for plan in retry_plans.values() for page_id in json.loads(plan)}
+        (
+            inspected, changed_metadata, stopped_at, list_interruption, listed_updated_max, scan_finished,
+        ) = changed_recent_metadata(
             client,
             project_url,
             local_manifest=local_manifest,
             limit=limit,
             batch_size=batch_size,
+            local_page_reader=local_page_reader,
+            unseen_retry_ids=unseen_ids,
             verified_through=verified_through,
         )
-        inspected = recent.inspected
-        changed_metadata = recent.changed_metadata
-        stopped_at = recent.stopped_at
-        listed_updated_max = recent.listed_updated_max
-        scan_finished = recent.scan_finished
+        if list_interruption is not None:
+            # No bodies were fetched. Leave all retry records intact until a readable scan.
+            return sync_result(
+                project_url=project_url, dry_run=dry_run, full_reconcile=False, inspected=inspected,
+                changed_metadata=changed_metadata, updated=0, skipped_nonpersistent=[], stopped_at=None,
+                complete=False, interrupted=list_interruption, commit_every=commit_every,
+                diagnostic=sync_interrupted_diagnostic(list_interruption, committed=0, full_reconcile=False),
+            )
         manifest = {"pages": [], "count": None, "projectName": None}
         reconcile = empty_manifest_reconcile()
+        pending_ids = unseen_ids | {str(page["id"]) for page in changed_metadata if page.get("id")}
 
-    # Recent sync stops scanning at the first unchanged page in updated-desc order
-    # that is older than the verified-through point (see changed_recent_metadata).
-    # Fetch and commit the oldest change first, so a run that is interrupted leaves
-    # only a contiguous block of the oldest changes committed: the next run still sees
-    # every uncommitted (newer) change above its stop point and resumes from there.
-    # Full reconcile re-derives its work list from the whole manifest, so order is
-    # irrelevant there and the manifest order is kept.
-    fetch_order = changed_metadata if full_reconcile else list(reversed(changed_metadata))
+    inferred_sources = rename_link_sources(
+        store, project, changed_metadata, local_manifest,
+        hosted_project=project_name_from_url(project_url),
+        remote_pages=manifest["pages"] if full_reconcile else None,
+        retry_source_ids=prior_sources - unseen_ids,
+    )
+    # A committed rename removes the old title from the next manifest diff.
+    # Fetch sources that depend solely on that evidence before any such rename.
+    # Oldest-first lets quiet recent retries stop at the usual unchanged page.
+    # The pending IDs also cover pages that move ahead of that point.
+    manifest_order = changed_metadata if full_reconcile else reversed(changed_metadata)
+    order_name = "manifest" if full_reconcile else "oldest-first"
+    fetch_order = [*inferred_sources, *manifest_order]
+    changed_metadata = changed_metadata + inferred_sources
+    # A single-page refresh can commit the rename before this sync is retried.
+    # Keep the source IDs as mandatory body reads even when the listing looks unchanged.
+    pending_sources = prior_sources | {
+        str(page["id"]) for page in changed_metadata if "renamed_link_target" in page["reasons"]
+    }
     hosted_line_ids_seen = 0
     committed_count = 0
     committed_updated_max = 0
     pending_pages: list[dict[str, Any]] = []
     pending_updated: list[int] = []
     skipped_nonpersistent: list[dict[str, Any]] = []
-    interruption: dict[str, Any] | None = None
+    interruption: dict[str, Any] | None = manifest.get("interrupted")
     retry_events = getattr(client, "retry_events", None)
     retry_events_before = len(retry_events) if isinstance(retry_events, list) else 0
 
-    def flush_pending() -> None:
-        nonlocal committed_count, committed_updated_max, pending_pages, pending_updated
+    def flush_pending(unread: int = 0) -> None:
+        nonlocal committed_count, committed_updated_max, interruption, pending_pages, pending_updated
         if not pending_pages:
             return
-        store.upsert_cosense_pages(pending_pages)
-        committed_count += len(pending_pages)
+        # An interrupt may arrive after SQLite commits but before this call returns.
+        # Hand off the batch once so the interrupt handler cannot submit it again.
+        batch, pending_pages = pending_pages, []
+        try:
+            store.upsert_cosense_pages(batch)
+        except NewerLocalPageError as error:
+            # The entire batch is still pending after the transaction rolled back.
+            if interruption is None:
+                interruption = {
+                    "error_class": "local-newer-conflict", "error": str(error), "title": error.title,
+                    "url": page_url_for_title(project_url, error.title), "remaining": len(batch) + unread,
+                }
+            pending_updated = []
+            return
+        for saved in batch:
+            page_id = str(saved.get("id") or "")
+            pending_ids.discard(page_id)
+            pending_sources.discard(page_id)
+            unseen_ids.discard(page_id)
+        committed_count += len(batch)
         committed_updated_max = max([committed_updated_max, *pending_updated])
-        pending_pages = []
         pending_updated = []
 
     if not dry_run:
+        # Save the plan before the first page can commit, including on Ctrl+C.
+        # Each writer owns a distinct record, so finishing cannot erase a plan
+        # another writer registered after this invocation's initial scan.
+        new_pages = new_retry_plan(retry_key, pending_ids) if pending_ids else {}
+        new_sources = new_retry_plan(source_key, pending_sources) if pending_sources else {}
+        if new_pages or new_sources:
+            store.set_metadata({**new_pages, **new_sources})
+            retry_plans.update(new_pages)
+            source_plans.update(new_sources)
         try:
             for index, page in enumerate(fetch_order):
                 page_url = page_url_for_title(project_url, str(page.get("title", "")))
+                page_id = str(page.get("id") or "")
+                local_source_only = (
+                    not full_reconcile and page_id not in prior_sources and page["reasons"] == ["renamed_link_target"]
+                )
                 try:
                     page_data = client.read_page(page_url)
+                    if not has_readable_page_body(page_data):
+                        raise CosenseCliError(
+                            command=["readPage", page_url], error_class="invalid-page",
+                            message="The hosted page body must include a lines array with text for each line.",
+                        )
+                    persistent = page_data.get("persistent", True)
+                    if not persistent:
+                        skipped_nonpersistent.append({"title": page.get("title"), "url": page_url})
+                        if local_source_only or not page.get("id"):
+                            pending_sources.discard(page_id)
+                            continue
+                    if page.get("id") and (not persistent or page_data.get("id") != page["id"]):
+                        raise CosenseCliError(
+                            command=["readPage", page_url],
+                            error_class="page-identity-changed",
+                            message=f"Expected page ID {page['id']!r} at {page_url}, "
+                                    f"received {page_data.get('id')!r} (persistent={persistent}).",
+                        )
+                    if timestamp_definitely_newer(
+                        page.get("local_updated"),
+                        parse_cosense_time(page_data.get("updated")),
+                        reference_precision_seconds=cosense_time_precision_seconds(page_data.get("updated")),
+                    ):
+                        raise CosenseCliError(
+                            command=["readPage", page_url], error_class="local-newer-conflict",
+                            message=f"The saved version of {page_data.get('title')!r} is newer than the hosted response.",
+                        )
                 except CosenseCliError as error:
+                    if local_source_only and error.error_class == "page-not-found":
+                        # A source known only from local links may have been deleted.
+                        skipped_nonpersistent.append({"title": page.get("title"), "url": page_url})
+                        pending_sources.discard(page_id)
+                        continue
                     interruption = {
                         "error_class": error.error_class,
                         "error": str(error)[:500],
@@ -305,34 +437,51 @@ def sync_from_cosense(
                         "remaining": len(fetch_order) - index,
                     }
                     break
-                if not page_data.get("persistent", True):
-                    skipped_nonpersistent.append({"title": page.get("title"), "url": page_url})
-                    continue
                 hosted_line_ids_seen += count_hosted_line_ids(page_data)
                 pending_pages.append(page_data)
                 pending_updated.append(parse_cosense_time(page.get("updated")) or 0)
                 if len(pending_pages) >= commit_every:
-                    flush_pending()
+                    flush_pending(len(fetch_order) - index - 1)
+                    if interruption is not None:
+                        break
         except KeyboardInterrupt:
-            # Keep what was already fetched; the commit order keeps resume correct.
+            # Preserve fetched pages that have not yet been handed to SQLite.
             flush_pending()
             raise
         flush_pending()
-        if interruption is None and scan_finished and (full_reconcile or verified_through is not None):
+        if reconcile["deleted_pages"] and interruption is None:
+            candidates = [page["id"] for page in reconcile["deleted_pages"]]
+            interruption = check_deletion_candidates(client, project_url, candidates, batch_size=batch_size)
+            if interruption is None:
+                reconcile["tombstoned_pages"] = store.tombstone_cosense_pages(candidates, reason="remote_manifest_missing")
+            else:
+                reconcile["deleted_pages"] = []
+        retry_metadata = new_retry_plan(retry_key, pending_ids) if pending_ids else {}
+        if pending_sources and (not full_reconcile or interruption is not None):
+            retry_metadata.update(new_retry_plan(source_key, pending_sources))
+        completed_plans = retry_plans if not full_reconcile or interruption is None else {}
+        point_metadata = {}
+        if (
+            interruption is None and not unseen_ids and scan_finished
+            and (full_reconcile or verified_through is not None)
+        ):
             # Every hosted page listed at or above the stop point was compared, and every
-            # changed one was fetched. A page edited after it was listed gets an
-            # `updated` at or above the newest listed time, so it stays above the new
-            # point. Recent sync on a store with no point keeps the old stop rule and
-            # cannot vouch for older pages, so only a full reconcile records the first one.
+            # changed one was fetched. A page edited after it was listed gets an `updated`
+            # at or above the newest listed time, so it stays above the new point. Recent
+            # sync on a store with no point keeps the old stop rule and cannot vouch for
+            # older pages, so only a full reconcile records the first one.
             verified_through = max(verified_through or 0, listed_updated_max)
-            store.set_metadata({cosense_sync_verified_through_key(store._require_project()): str(verified_through)})
+            point_metadata[cosense_sync_verified_through_key(project)] = str(verified_through)
+        resolved_legacy = {}
         if full_reconcile and interruption is None:
-            reconcile["tombstoned_pages"] = store.tombstone_cosense_pages(
-                [page["id"] for page in reconcile["deleted_pages"] if page.get("id")],
-                reason="remote_manifest_missing",
-            )
+            legacy_markers.pop(legacy_key, None)
+            if legacy_key in metadata:
+                resolved_legacy[legacy_key] = metadata[legacy_key]
         store.set_metadata(
             {
+                **legacy_markers,
+                **retry_metadata,
+                **point_metadata,
                 "last_sync_project": project_url,
                 "last_sync_checked": str(inspected),
                 "last_sync_updated": str(committed_updated_max),
@@ -340,9 +489,13 @@ def sync_from_cosense(
                 "last_sync_manifest_count": str(manifest.get("count") or len(manifest["pages"])),
                 "last_sync_deleted": str(len(reconcile["tombstoned_pages"])),
                 "last_sync_renamed": str(len(reconcile["renamed_pages"])),
-                "last_sync_complete": "true" if interruption is None and scan_finished else "false",
+                # Older releases read "false" here, with no retry plan, as an interrupted
+                # sync that lost its page IDs, so a run cut off by --limit is kept apart.
+                "last_sync_complete": "false" if interruption is not None or unseen_ids else "true",
+                "last_sync_scan_finished": "true" if scan_finished else "false",
                 "last_sync_committed": str(committed_count),
-            }
+            },
+            remove_if_unchanged={**completed_plans, **source_plans, **resolved_legacy},
         )
 
     retries = None
@@ -361,8 +514,26 @@ def sync_from_cosense(
             committed=committed_count,
             full_reconcile=full_reconcile,
         )
+    elif unseen_ids:
+        diagnostic = {
+            "type": "recent_sync_pages_not_listed",
+            "severity": "warning",
+            "message": f"{len(unseen_ids)} page(s) from an interrupted sync were missing from this scan.",
+            "next_actions": ["Increase --limit, or use --full-reconcile to check the full manifest for deletions."],
+        }
     elif not scan_finished:
-        diagnostic = sync_limit_reached_diagnostic(limit=limit, inspected=inspected)
+        diagnostic = {
+            "type": "recent_sync_limit_reached",
+            "severity": "warning",
+            "message": (
+                f"Recent sync reached its inspection limit of {limit} entries before the point it verified "
+                "last time; older changed pages may remain."
+            ),
+            "next_actions": [
+                "Rerun with a larger --limit (the next run scans from the newest page down to the same point), "
+                "or use --full-reconcile.",
+            ],
+        }
     elif not full_reconcile and verified_through is None:
         diagnostic = {
             "type": "sync_without_verified_point",
@@ -392,13 +563,31 @@ def sync_from_cosense(
         tombstoned_pages=reconcile["tombstoned_pages"],
         hosted_line_ids_seen=hosted_line_ids_seen,
         diagnostic=diagnostic,
-        complete=interruption is None and scan_finished,
+        complete=interruption is None and not unseen_ids and scan_finished,
         interrupted=interruption,
         verified_through=verified_through,
         commit_every=commit_every,
-        fetch_order="manifest" if full_reconcile else "oldest-first",
+        fetch_order="rename-sources-first" if inferred_sources else order_name,
         retries=retries,
     )
+
+
+def new_retry_plan(key: str, page_ids: set[str]) -> dict[str, str]:
+    return {f"{key}#{uuid4().hex}": json.dumps(sorted(page_ids))}
+
+
+def untracked_recent_sync_markers(metadata: dict[str, str], projects: list[str]) -> dict[str, str]:
+    url = metadata.get("last_sync_project")
+    if not url or metadata.get("last_sync_mode") != "recent" or metadata.get("last_sync_complete") != "false":
+        return {}
+    # Older releases saved one URL for the whole database and no local mirror
+    # name. Preserve that evidence before another project's sync replaces it.
+    prefixes = {f"project.{project}.recent_sync_pending.{canonical_project_url(url)}" for project in projects}
+    for key in metadata:
+        prefix, _, run = key.rpartition("#")
+        if re.fullmatch("[0-9a-f]{32}", run):
+            prefixes.discard(prefix.removesuffix("#rename-sources"))
+    return {prefix + "#legacy#missing-page-ids": "true" for prefix in prefixes}
 
 
 def count_values(values: Any) -> dict[str, int]:
@@ -408,30 +597,25 @@ def count_values(values: Any) -> dict[str, int]:
     return counts
 
 
-def sync_limit_reached_diagnostic(*, limit: int, inspected: int) -> dict[str, Any]:
-    return {
-        "type": "sync_limit_reached",
-        "severity": "warning",
-        "message": (
-            f"recent sync inspected {inspected} page(s) and reached --limit {limit} before the point it had "
-            "verified last time; older changed pages may remain"
-        ),
-        "next_actions": [
-            "Rerun with a larger --limit. The next run scans from the newest page again, down to the same point.",
-            "Or run sync with --full-reconcile.",
-        ],
-    }
-
-
 def sync_interrupted_diagnostic(
     interruption: dict[str, Any],
     *,
     committed: int,
     full_reconcile: bool,
 ) -> dict[str, Any]:
-    next_actions = [
-        "Rerun the same sync command. Pages already committed are kept; the next run resumes from the oldest uncommitted change.",
-    ]
+    if interruption.get("stage") == "manifest":
+        command = "sync --full-reconcile" if full_reconcile else "sync"
+        return {
+            "type": "sync_interrupted",
+            "severity": "warning",
+            "message": interruption["error"],
+            "error_class": interruption["error_class"],
+            "next_actions": [f"Rerun {command} to compare a fresh hosted page list."],
+        }
+    resume = "Rerun sync --full-reconcile to finish comparing the whole manifest." if full_reconcile else (
+        "Rerun the same sync command to resume fetching recent changes."
+    )
+    next_actions = [resume + " Pages already committed are kept."]
     if interruption.get("error_class") == "rate-limited":
         next_actions.append(
             "Hosted Cosense kept answering HTTP 429 after the retry budget. Wait several minutes before rerunning, "
@@ -439,6 +623,10 @@ def sync_interrupted_diagnostic(
         )
     elif interruption.get("error_class") == "transient-server-error":
         next_actions.append("Hosted Cosense kept returning 5xx after the retry budget. Rerun later.")
+    elif interruption.get("error_class") == "page-identity-changed":
+        next_actions.append("The title may have moved to another page. Rerun sync --full-reconcile to find the current title by ID.")
+    elif interruption.get("error_class") == "local-newer-conflict":
+        next_actions.append("The newer local copy was kept. Check the page with refresh-page before retrying.")
     else:
         next_actions.append(
             "This page failed with a non-transient error; a rerun will stop at the same page until it is readable. "
@@ -469,14 +657,15 @@ def refresh_page_from_cosense(
     client = client or CosenseCliClient()
     target = parse_cosense_page_url(page_url)
     remote_page = client.read_page(target["page_url"])
+    if not has_readable_page_body(remote_page):
+        raise ValueError("The hosted page body must include a lines array with text for each line.")
     checked_at = int(time.time())
     remote_id = str(remote_page.get("id") or "")
     remote_title = str(remote_page.get("title") or "")
     if not remote_title or (remote_page.get("persistent", True) and not remote_id):
         raise ValueError("cosense readPage result must include title and persistent pages must include id")
 
-    project_metadata = store.project_metadata()
-    project = str(project_metadata["name"])
+    project = store._require_project()
     local_manifest = store.cosense_project_page_manifest()
     local_page = local_manifest.get(remote_id)
     local_title_payload = store.cosense_page_dict_by_norm(project, normalize_title(remote_title))
@@ -524,9 +713,14 @@ def refresh_page_from_cosense(
             remote_precision_seconds=remote_updated_precision,
         ):
             page_to_store = {**remote_page, "updated": local_updated}
-        store.upsert_cosense_pages([page_to_store])
-        action = "upserted"
-        updated = 1
+        try:
+            store.upsert_cosense_pages([page_to_store])
+        except NewerLocalPageError:
+            local_newer = True
+            action = "local-newer-conflict"
+        else:
+            action = "upserted"
+            updated = 1
     else:
         action = "cache-hit"
 
@@ -604,6 +798,8 @@ def refresh_page_boundary_diagnostic(
     remote_page: dict[str, Any],
 ) -> dict[str, Any] | None:
     project_metadata = store.project_metadata()
+    if project_metadata is None:
+        raise ValueError("selected project no longer exists")
     project = str(project_metadata["name"])
     source_type = store.metadata().get(f"project.{project}.source_type")
     if source_type not in {None, "cosense"}:
@@ -633,18 +829,10 @@ def refresh_page_boundary_diagnostic(
             ],
         }
     acquisition = store.project_acquisition_metadata()
-    acquisition_url = str((acquisition or {}).get("project_url") or "")
-    source_export = str(project_metadata.get("source_export") or "")
-    source_project_url = source_export.removeprefix("cosense:") if source_export.startswith("cosense:") else ""
-    expected_project_url = acquisition_url or source_project_url
-    if expected_project_url and canonical_project_url(expected_project_url) != canonical_project_url(project_url):
-        return {
-            "type": "project_url_mismatch",
-            "severity": "warning",
-            "message": "page URL does not belong to the hosted project recorded for this namespace",
-            "expected_project_url": canonical_project_url(expected_project_url),
-            "actual_project_url": canonical_project_url(project_url),
-        }
+    expected_project_url = recorded_project_url(project_metadata, acquisition)
+    mismatch = project_url_mismatch_diagnostic(expected_project_url, project_url)
+    if mismatch is not None:
+        return mismatch
     if not expected_project_url and normalize_title(project) != normalize_title(url_project) and local_page is None:
         return {
             "type": "project_identity_unverified",
@@ -715,31 +903,6 @@ def cosense_page_content_hash(page: dict[str, Any]) -> str:
     return hashlib.sha256(payload.encode("utf-8")).hexdigest()
 
 
-def cosense_time_precision_seconds(value: Any) -> int:
-    """Return the uncertainty interval represented by a Cosense timestamp."""
-    if isinstance(value, (int, float)):
-        return 1
-    if not isinstance(value, str):
-        return 1
-    iso_part = value.split(" ", 1)[0]
-    if "T" not in iso_part:
-        return 86_400
-    time_part = iso_part.split("T", 1)[1]
-    time_without_zone = re.split(r"Z|[+-]\d{2}:?\d{2}$", time_part, maxsplit=1)[0]
-    return 1 if time_without_zone.count(":") >= 2 else 60
-
-
-def timestamp_definitely_newer(
-    candidate: int | None,
-    reference: int | None,
-    *,
-    reference_precision_seconds: int,
-) -> bool:
-    if candidate is None or reference is None:
-        return False
-    return candidate >= reference + max(reference_precision_seconds, 1)
-
-
 def should_preserve_local_updated_precision(
     reasons: list[str],
     *,
@@ -790,18 +953,35 @@ def quote_shell_arg(value: str) -> str:
     return "'" + value.replace("'", "'\"'\"'") + "'"
 
 
-def sync_boundary_diagnostic(store: SQLiteStore) -> dict[str, Any] | None:
+def recorded_project_url(project_metadata: dict[str, Any] | None, acquisition: dict[str, Any] | None) -> str:
+    acquisition_url = str((acquisition or {}).get("project_url") or "")
+    source_export = str((project_metadata or {}).get("source_export") or "")
+    return acquisition_url or (source_export.removeprefix("cosense:") if source_export.startswith("cosense:") else "")
+
+
+def project_url_mismatch_diagnostic(expected_url: str, actual_url: str) -> dict[str, Any] | None:
+    if not expected_url or canonical_project_url(expected_url) == canonical_project_url(actual_url):
+        return None
+    return {
+        "type": "project_url_mismatch",
+        "severity": "warning",
+        "message": "URL does not belong to the hosted project recorded for this namespace",
+        "expected_project_url": canonical_project_url(expected_url),
+        "actual_project_url": canonical_project_url(actual_url),
+        "next_actions": [f"Use {expected_url} for this namespace, or select the local namespace for {actual_url}."],
+    }
+
+
+def sync_boundary_diagnostic(store: SQLiteStore, project_url: str) -> dict[str, Any] | None:
     acquisition = store.project_acquisition_metadata()
-    if acquisition is None:
-        return None
-    coverage = str(acquisition.get("coverage") or "")
-    if coverage == "full-list":
-        return None
+    if acquisition is None or acquisition.get("coverage") == "full-list":
+        expected_url = recorded_project_url(store.project_metadata(), acquisition)
+        return project_url_mismatch_diagnostic(expected_url, project_url)
     return {
         "type": "partial_acquisition_not_syncable",
         "severity": "warning",
         "message": "sync is for full hosted mirrors; partial acquisition namespaces should be refreshed by rerunning acquire with the same criteria",
-        "coverage": coverage or None,
+        "coverage": acquisition.get("coverage") or None,
         "acquisition_mode": acquisition.get("mode"),
         "criteria_fingerprint": acquisition.get("criteria_fingerprint"),
         "next_actions": [
@@ -811,21 +991,6 @@ def sync_boundary_diagnostic(store: SQLiteStore) -> dict[str, Any] | None:
     }
 
 
-@dataclass
-class RecentScan:
-    inspected: int
-    changed_metadata: list[dict[str, Any]]
-    stopped_at: dict[str, Any] | None
-    listed_updated_max: int
-    # True when the scan reached its stop point or the end of the hosted list;
-    # False when --limit cut it off first.
-    scan_finished: bool
-
-
-def max_listed_updated(pages: list[dict[str, Any]]) -> int:
-    return max([0, *((parse_cosense_time(page.get("updated")) or 0) for page in pages)])
-
-
 def changed_recent_metadata(
     client: CosenseClient,
     project_url: str,
@@ -833,10 +998,13 @@ def changed_recent_metadata(
     local_manifest: dict[str, dict[str, Any]],
     limit: int,
     batch_size: int,
+    local_page_reader: Callable[[str], dict[str, Any] | None] | None = None,
+    unseen_retry_ids: set[str] | None = None,
     verified_through: int | None = None,
-) -> RecentScan:
+) -> tuple[int, list[dict[str, Any]], dict[str, Any] | None, dict[str, Any] | None, int, bool]:
     """Scan hosted pages newest first and collect the ones that differ locally.
 
+    Remove each listed ID from unseen_retry_ids before considering an early stop.
     The scan stops at an unchanged, unpinned page whose `updated` is at or below
     `verified_through`: every page at or below that point was compared by an earlier
     import or finished sync, and a page edited since then has a newer `updated`.
@@ -846,18 +1014,42 @@ def changed_recent_metadata(
     edited after the last listing but within the same second as the point, and listed
     below an unchanged page of that second, is not reached. With no point (a store
     from before it was recorded) the scan keeps stopping at the first unchanged page.
+
+    Returns (inspected, changed, stopped_at, interruption, newest listed `updated`,
+    scan_finished). scan_finished is False when --limit cut the scan off before its
+    stop point and the end of the hosted list.
     """
     inspected = 0
     skip = 0
     changed_by_key: dict[str, dict[str, Any]] = {}
     stopped_at: dict[str, Any] | None = None
+    interruption: dict[str, Any] | None = None
     listed_updated_max = 0
     reached_end = False
 
     while inspected < limit:
         current_limit = min(batch_size, limit - inspected)
-        result = client.list_pages(project_url, sort="updated", limit=current_limit, skip=skip)
-        pages = result.get("pages") or []
+        try:
+            result = client.list_pages(project_url, sort="updated", limit=current_limit, skip=skip)
+            pages = result.get("pages") if isinstance(result, dict) else None
+            if not isinstance(pages, list) or any(
+                not isinstance(page, dict) or not isinstance(page.get("title"), str) or not page["title"]
+                for page in pages
+            ):
+                raise CosenseCliError(
+                    command=["listPages", project_url], error_class="inconsistent-manifest",
+                    message="The hosted page list must include a pages array of titled entries.",
+                )
+            count = _int_or_none(result.get("count"))
+            if not pages and count is not None and skip < count:
+                raise CosenseCliError(
+                    command=["listPages", project_url], error_class="inconsistent-manifest",
+                    message=f"The hosted page list ended after {skip} entries but reported {count}.",
+                )
+        except CosenseCliError as error:
+            interruption = {"stage": "manifest", "error_class": error.error_class,
+                            "error": str(error)[:500], "url": project_url}
+            break
         if not pages:
             reached_end = True
             break
@@ -865,8 +1057,10 @@ def changed_recent_metadata(
         for page in pages:
             inspected += 1
             page_id = str(page.get("id") or "")
+            if unseen_retry_ids is not None:
+                unseen_retry_ids.discard(page_id)
             local_page = local_manifest.get(page_id) if page_id else None
-            reasons = sync_change_reasons(page, local_page)
+            reasons = sync_change_reasons(page, local_page, local_page_reader=local_page_reader)
             pin = int(page.get("pin") or 0)
             remote_updated = parse_cosense_time(page.get("updated")) or 0
             listed_updated_max = max(listed_updated_max, remote_updated)
@@ -878,7 +1072,7 @@ def changed_recent_metadata(
                 continue
 
             at_or_below_point = verified_through is None or remote_updated <= verified_through
-            if local_page is not None and pin <= 0 and at_or_below_point:
+            if local_page is not None and pin <= 0 and not unseen_retry_ids and at_or_below_point:
                 stopped_at = {
                     "id": page_id,
                     "title": page.get("title"),
@@ -893,18 +1087,20 @@ def changed_recent_metadata(
             break
         skip += len(pages)
 
-    if not reached_end and stopped_at is None and inspected >= limit:
+    if interruption is None and not reached_end and stopped_at is None and inspected >= limit:
         # The last allowed page may also have been the last hosted page; ask once more.
-        probe = client.list_pages(project_url, sort="updated", limit=1, skip=inspected)
-        reached_end = not (probe.get("pages") or [])
+        try:
+            probe = client.list_pages(project_url, sort="updated", limit=1, skip=inspected)
+            reached_end = not (probe.get("pages") if isinstance(probe, dict) else None)
+        except CosenseCliError:
+            reached_end = False
 
-    return RecentScan(
-        inspected=inspected,
-        changed_metadata=list(changed_by_key.values()),
-        stopped_at=stopped_at,
-        listed_updated_max=listed_updated_max,
-        scan_finished=stopped_at is not None or reached_end,
-    )
+    scan_finished = interruption is None and (stopped_at is not None or reached_end)
+    return inspected, list(changed_by_key.values()), stopped_at, interruption, listed_updated_max, scan_finished
+
+
+def max_listed_updated(pages: list[dict[str, Any]]) -> int:
+    return max([0, *((parse_cosense_time(page.get("updated")) or 0) for page in pages)])
 
 
 def list_full_page_manifest(
@@ -912,33 +1108,70 @@ def list_full_page_manifest(
     project_url: str,
     *,
     batch_size: int,
+    require_single_response: bool = False,
 ) -> dict[str, Any]:
     pages: list[dict[str, Any]] = []
     remote_count: int | None = None
     project_name: str | None = None
-    skip = 0
-    previous_batch_key: tuple[tuple[Any, Any], ...] | None = None
+    seen_ids: set[str] = set()
+    error: str | None = None
+    error_class = "inconsistent-manifest"
 
     while True:
-        result = client.list_pages(project_url, sort="updated", limit=batch_size, skip=skip)
+        result = client.list_pages(project_url, sort="updated", limit=batch_size, skip=len(pages))
+        if not isinstance(result, dict) or not isinstance(result.get("pages"), list):
+            error = "The hosted page list did not include a pages array."
+            break
         project_name = project_name or result.get("projectName")
-        if remote_count is None and result.get("count") is not None:
-            remote_count = int(result["count"])
-        batch = result.get("pages") or []
-        if not batch:
-            break
-        batch_key = tuple((page.get("id"), page.get("title")) for page in batch)
-        if skip > 0 and batch_key == previous_batch_key:
-            break
-        previous_batch_key = batch_key
+        if result.get("count") is not None:
+            count = _int_or_none(str(result["count"]))
+            if count is None or count < 0 or (remote_count is not None and count != remote_count):
+                error = "The hosted page count was invalid or changed during pagination."
+                break
+            remote_count = count
+        batch = result["pages"]
         pages.extend(batch)
-        skip += len(batch)
-        if remote_count is not None and len(pages) >= remote_count:
-            break
-        if len(batch) < batch_size:
+        for page in batch:
+            page_id = page.get("id") if isinstance(page, dict) else None
+            if not isinstance(page_id, str) or not page_id.strip() or page_id in seen_ids:
+                error = "The hosted page list contained a missing or repeated page ID."
+                break
+            seen_ids.add(page_id)
+        if require_single_response and error is None and len(pages) != remote_count:
+            # Offset pagination can repeatedly skip a live ID as pages move.
+            # Only a counted, complete response from offset zero proves absence.
+            error_class = "deletion-not-confirmed"
+            error = "All deletions were deferred: one hosted response must include the total count and every page ID."
+            if remote_count is not None and remote_count > batch_size:
+                error += f" Retry with --full-reconcile --batch-size {remote_count} if the host permits it."
+        if error or not batch or (remote_count is not None and len(pages) >= remote_count):
             break
 
-    return {"pages": pages, "count": remote_count, "projectName": project_name}
+    if error is None and remote_count is not None and len(pages) != remote_count:
+        error = f"The hosted page list contained {len(pages)} entries but reported {remote_count}."
+    interruption = None
+    if error:
+        interruption = {"stage": "manifest", "error_class": error_class, "error": error, "url": project_url}
+    return {"pages": pages, "count": remote_count, "projectName": project_name, "interrupted": interruption}
+
+
+def check_deletion_candidates(
+    client: CosenseClient, project_url: str, candidates: list[str], *, batch_size: int,
+) -> dict[str, Any] | None:
+    # Recheck by ID just before deletion: a restored page may have a new title.
+    try:
+        manifest = list_full_page_manifest(client, project_url, batch_size=batch_size, require_single_response=True)
+    except CosenseCliError as error:
+        return {"stage": "manifest", "url": project_url, "error_class": error.error_class,
+                "error": f"Could not confirm deletions: {str(error)[:500]}"}
+    if manifest["interrupted"]:
+        return manifest["interrupted"]
+    reappeared = set(candidates).intersection(page["id"] for page in manifest["pages"])
+    if reappeared:
+        return {"stage": "manifest", "url": project_url, "error_class": "deletion-not-confirmed",
+                "error": "Deletion candidates reappeared in the hosted page list. All deletions were deferred.",
+                "page_ids": sorted(reappeared)}
+    return None
 
 
 def empty_manifest_reconcile() -> dict[str, Any]:
@@ -954,6 +1187,8 @@ def empty_manifest_reconcile() -> dict[str, Any]:
 def reconcile_full_manifest(
     local_manifest: dict[str, dict[str, Any]],
     remote_pages: list[dict[str, Any]],
+    *,
+    local_page_reader: Callable[[str], dict[str, Any] | None] | None = None,
 ) -> dict[str, Any]:
     changed_by_key: dict[str, dict[str, Any]] = {}
     remote_by_id: dict[str, dict[str, Any]] = {}
@@ -966,7 +1201,7 @@ def reconcile_full_manifest(
             continue
         remote_by_id[page_id] = page
         local_page = local_manifest.get(page_id)
-        reasons = sync_change_reasons(page, local_page)
+        reasons = sync_change_reasons(page, local_page, local_page_reader=local_page_reader)
         if local_page is None:
             missing_local_pages.append(sync_page_summary(page, local_page=local_page, reasons=["missing_local"]))
         if local_page is not None and "renamed" in reasons:
@@ -1001,7 +1236,12 @@ def reconcile_full_manifest(
     }
 
 
-def sync_change_reasons(page: dict[str, Any], local_page: dict[str, Any] | None) -> list[str]:
+def sync_change_reasons(
+    page: dict[str, Any],
+    local_page: dict[str, Any] | None,
+    *,
+    local_page_reader: Callable[[str], dict[str, Any] | None] | None = None,
+) -> list[str]:
     if local_page is None:
         return ["missing_local"]
     reasons: list[str] = []
@@ -1011,13 +1251,103 @@ def sync_change_reasons(page: dict[str, Any], local_page: dict[str, Any] | None)
         reasons.append("updated")
     remote_title = str(page.get("title") or "")
     local_title = str(local_page.get("title") or "")
-    if remote_title and local_title and normalize_title(remote_title) != normalize_title(local_title):
+    if remote_title and local_title and remote_title != local_title:
         reasons.append("renamed")
     remote_line_count = _int_or_none(page.get("linesCount"))
     local_line_count = _int_or_none(local_page.get("line_count"))
     if remote_line_count is not None and local_line_count is not None and remote_line_count != local_line_count:
         reasons.append("line_count_mismatch")
+    descriptions = page.get("descriptions")
+    if (
+        not reasons and local_page_reader is not None
+        and isinstance(descriptions, list) and descriptions
+        and all(isinstance(description, str) for description in descriptions)
+    ):
+        local_payload = local_page_reader(str(local_page["id"]))
+        if local_payload is not None and not descriptions_match_lines(descriptions, local_payload.get("lines") or []):
+            reasons.append("descriptions_mismatch")
     return list(dict.fromkeys(reasons))
+
+
+def descriptions_match_lines(descriptions: list[str], lines: list[dict[str, Any]]) -> bool:
+    body: list[tuple[str, bool]] = []
+    block_indent: int | None = None
+    for line in lines[1:]:
+        text = str(line.get("text", ""))
+        stripped = text.lstrip()
+        if not stripped:
+            continue
+        indent = len(text) - len(stripped)
+        if block_indent is not None and indent <= block_indent:
+            block_indent = None
+        if block_indent is None and stripped.startswith(("code:", "table:")):
+            block_indent = indent
+            continue
+        code_preview = block_indent is not None or stripped.startswith(("? ", "$ "))
+        body.append((stripped.rstrip(), code_preview))
+
+    summaries = [description.strip() for description in descriptions if description.strip()]
+    if len(summaries) > len(body):
+        return False
+    for (text, code_preview), description in zip(body, summaries):
+        if code_preview and description.startswith("`"):
+            preview = description[1:].lstrip()
+            candidates = (text, text.replace("`", r"\`"))
+            if any((candidate + "`").startswith(preview) for candidate in candidates):
+                continue
+            # A truncated preview may still have a synthetic closing delimiter.
+            # An escaped final backtick belongs to the content, so retain it.
+            if preview.endswith("`"):
+                prefix = preview[:-1]
+                backslashes = len(prefix) - len(prefix.rstrip("\\"))
+                if backslashes % 2 == 0 and any(candidate.startswith(prefix) for candidate in candidates):
+                    continue
+            return False
+        if text.startswith("`") and description.startswith("`"):
+            text = "`" + text[1:].lstrip()
+            description = "`" + description[1:].lstrip()
+        if not text.startswith(description):
+            return False
+    return True
+
+
+def rename_link_sources(
+    store: SQLiteStore,
+    project: str,
+    changed_metadata: list[dict[str, Any]],
+    local_manifest: dict[str, dict[str, Any]],
+    *,
+    hosted_project: str,
+    remote_pages: list[dict[str, Any]] | None,
+    retry_source_ids: set[str],
+) -> list[dict[str, Any]]:
+    """Add the reason to listed changes and return sources found only by their links."""
+    source_ids = set(retry_source_ids)
+    for page in changed_metadata:
+        if "renamed" in page["reasons"]:
+            source_ids.update(store.cosense_rename_source_ids(
+                project, str(page["id"]), page["local_title"], page["title"], hosted_project=hosted_project,
+            ))
+    if not source_ids:
+        return []
+    remote_by_id = {str(page["id"]): page for page in remote_pages or [] if page.get("id")}
+    listed = {str(page["id"]): page for page in changed_metadata if page.get("id")}
+    inferred = []
+    for source_id in sorted(source_ids):
+        if source_id in listed:
+            listed[source_id]["reasons"].append("renamed_link_target")
+            continue
+        local = local_manifest.get(source_id)
+        if local is None:
+            continue
+        if remote_pages is None:
+            source = {**local, "linesCount": local["line_count"]}
+        elif source_id in remote_by_id:
+            source = remote_by_id[source_id]
+        else:
+            continue  # Full reconciliation will tombstone this source.
+        inferred.append(sync_page_summary(source, reasons=["renamed_link_target"], local_page=local))
+    return inferred
 
 
 def add_changed_metadata(

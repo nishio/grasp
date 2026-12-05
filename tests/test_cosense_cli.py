@@ -1,4 +1,5 @@
 import io
+from copy import deepcopy
 import json
 import subprocess
 import tempfile
@@ -17,6 +18,7 @@ from grasp.cosense_cli import (
     parse_cosense_page_url,
     refresh_page_from_cosense,
     retry_after_seconds_from_text,
+    sync_change_reasons,
     sync_from_cosense,
 )
 from grasp.sqlite_store import SQLiteStore, ensure_store_schema, import_export_to_sqlite, parse_cosense_time
@@ -84,6 +86,30 @@ class ExactPageClient:
     def read_page(self, page_url):
         self.read_urls.append(page_url)
         return self.page
+
+
+class ManifestClient:
+    def __init__(self, manifest, pages, *, read_errors=None):
+        self.manifest = manifest
+        self.pages = {page["title"]: page for page in pages}
+        self.read_errors = read_errors or {}
+        self.read_urls = []
+        self.list_calls = []
+
+    def list_pages(self, project_url, *, sort, limit, skip):
+        self.list_calls.append({"sort": sort, "limit": limit, "skip": skip})
+        return {
+            "projectName": "fixture",
+            "count": len(self.manifest),
+            "pages": self.manifest[skip : skip + limit],
+        }
+
+    def read_page(self, page_url):
+        self.read_urls.append(page_url)
+        title = unquote(page_url.rsplit("/", 1)[-1])
+        if title in self.read_errors:
+            raise self.read_errors[title]
+        return self.pages[title]
 
 
 class FullReconcileClient:
@@ -371,6 +397,61 @@ FIXTURE = {
         },
     ],
 }
+
+
+RENAME_REWRITE_FIXTURE = {
+    "name": "fixture",
+    "pages": [
+        {
+            "id": "bbbbbbbbbbbbbbbbbbbbbbbb",
+            "title": "B",
+            "created": 1,
+            "updated": 10,
+            "lines": [
+                {"text": "B", "updated": 10},
+                {"text": "参照先は[旧名]です", "updated": 10},
+                {"text": "末尾の説明文", "updated": 10},
+            ],
+        },
+        {
+            "id": "cccccccccccccccccccccccc",
+            "title": "C",
+            "created": 1,
+            "updated": 5,
+            "lines": [
+                {"text": "C"},
+                {"text": ""},
+                {"text": "code:sample.py"},
+                {"text": " print('[旧名]')"},
+                {"text": "  indented()"},
+                {"text": ""},
+                {"text": "table:sample"},
+                {"text": "\t名前\t値"},
+                {"text": "\t旧名\t1"},
+                {"text": "本文の続き"},
+            ],
+        },
+    ],
+}
+
+RENAME_REWRITE_MANIFEST = [
+    {
+        "id": "bbbbbbbbbbbbbbbbbbbbbbbb",
+        "title": "B",
+        "updated": 10,
+        "linesCount": 3,
+        "charsCount": 33,
+        "descriptions": ["参照先は[新名]です", "末尾"],
+    },
+    {
+        "id": "cccccccccccccccccccccccc",
+        "title": "C",
+        "updated": 5,
+        "linesCount": 10,
+        "charsCount": 0,
+        "descriptions": ["`print('[旧名]')`", "`indented()`", "`名前\t値`", "`旧名\t1`", "本文の続"],
+    },
+]
 
 
 class CosenseCliSyncTests(unittest.TestCase):
@@ -815,11 +896,572 @@ class CosenseCliSyncTests(unittest.TestCase):
             finally:
                 store.close()
 
+    def test_sync_description_comparison_handles_previews_and_blocks(self):
+        cases = [
+            ("plain prefix", ["B", "", "  参照先は[旧名]です", "末尾の説明文"], ["参照先は[旧名]です", "末尾"], []),
+            ("code", ["B", "code:sample.py", " print('ok')", "  indented()", "after"],
+             ["`print('ok')`", "`indented()`", "after"], []),
+            ("nested code", ["B", " parent", " code:sample", "  child", "   nested", "after"],
+             ["parent", "`child`", "`nested`", "after"], []),
+            ("literal headers", ["B", "code:sample", " code:literal", " table:literal"],
+             ["`code:literal`", "`table:literal`"], []),
+            ("truncated code", ["B", "code:sample", " print('long suffix')"], ["`print('long"], []),
+            ("code indentation", ["B", "code:sample", "   indented()"], ["`  indented()`"], []),
+            ("inline code indentation", ["B", "`  literal`"], ["`  literal`"], []),
+            ("table", ["B", "table:sample", "\t名前\t値", "\t旧名\t1", "after"],
+             ["`名前\t値`", "`旧名\t1`", "after"], []),
+            ("escaped table", ["B", "table:sample", "\t`旧名`\t1"], ["`\\`旧名\\`\t1`"], []),
+            ("truncated escaped backtick", ["B", "code:sample", " quote `long suffix`"], [r"`quote \`"], []),
+            ("escaped backtick is content", ["B", "code:sample", r" quote \tail"],
+             [r"`quote \`"], ["descriptions_mismatch"]),
+            ("renamed link", ["B", "参照先は[旧名]です"], ["参照先は[新名]です"], ["descriptions_mismatch"]),
+            ("additional description", ["B", "本文"], ["本文", "追記"], ["descriptions_mismatch"]),
+            ("ordered prefix", ["B", "古い先頭", "新しい先頭"], ["新しい先頭"], ["descriptions_mismatch"]),
+            ("missing descriptions", ["B", "本文"], None, []),
+            ("empty descriptions", ["B", "本文"], [], []),
+            ("blank descriptions", ["B", "本文"], [""], []),
+            ("malformed descriptions", ["B", "本文"], "本文", []),
+            ("malformed entry", ["B", "本文"], [None], []),
+        ]
+        for name, lines, descriptions, expected in cases:
+            with self.subTest(name=name):
+                local_page = {"id": "bbbbbbbbbbbbbbbbbbbbbbbb", "title": "B", "updated": 10, "line_count": len(lines)}
+                remote_page = {
+                    "title": "B", "updated": 10, "linesCount": len(lines),
+                    "charsCount": 0, "descriptions": descriptions,
+                }
+                reader = mock.Mock(return_value={"lines": [{"text": text} for text in lines]})
+                self.assertEqual(sync_change_reasons(remote_page, local_page, local_page_reader=reader), expected)
+
+    def test_sync_does_not_read_local_body_when_metadata_already_changed(self):
+        reader = mock.Mock(side_effect=AssertionError("unnecessary local body read"))
+        local_page = {"title": "B", "updated": 10, "line_count": 3}
+        reasons = sync_change_reasons(
+            {"title": "B", "updated": 20, "linesCount": 3, "descriptions": ["本文"]},
+            local_page, local_page_reader=reader,
+        )
+        self.assertEqual(reasons, ["updated"])
+        reader.assert_not_called()
+
+    def test_sync_compares_descriptions_by_id_when_normalized_titles_collide(self):
+        for full_reconcile in (False, True):
+            for rewrite in (False, True):
+                with self.subTest(full_reconcile=full_reconcile, rewrite=rewrite), tempfile.TemporaryDirectory() as tmpdir:
+                    fixture = {
+                        "name": "fixture",
+                        "pages": [
+                            {
+                                "id": "aaaaaaaaaaaaaaaaaaaaaaaa", "title": "Straße", "updated": 10,
+                                "lines": [{"text": "Straße"}, {"text": "参照先は[新名]です"}],
+                            },
+                            {
+                                "id": "bbbbbbbbbbbbbbbbbbbbbbbb", "title": "Strasse", "updated": 20,
+                                "lines": [{"text": "Strasse"}, {"text": "参照先は[旧名]です"}],
+                            },
+                        ],
+                    }
+                    remote_pages = deepcopy(fixture["pages"])
+                    if rewrite:
+                        remote_pages[1]["lines"][1]["text"] = "参照先は[新名]です"
+                    manifest = [
+                        {
+                            "id": page["id"], "title": page["title"], "updated": page["updated"],
+                            "linesCount": len(page["lines"]), "descriptions": [page["lines"][1]["text"]],
+                        }
+                        for page in reversed(remote_pages)
+                    ]
+                    export_path = Path(tmpdir) / "export.json"
+                    store_path = Path(tmpdir) / "store.sqlite"
+                    export_path.write_text(json.dumps(fixture), encoding="utf-8")
+                    import_export_to_sqlite(export_path, store_path)
+                    client = ManifestClient(manifest, remote_pages)
+                    store = SQLiteStore(store_path)
+                    try:
+                        result = sync_from_cosense(
+                            store, "https://scrapbox.io/fixture/", client=client,
+                            full_reconcile=full_reconcile,
+                        )
+                        self.assertEqual(result["changed"], int(rewrite))
+                        self.assertEqual(result["updated"], int(rewrite))
+                        self.assertEqual(client.read_urls, ["https://scrapbox.io/fixture/Strasse"] if rewrite else [])
+                        if rewrite:
+                            self.assertEqual(result["changed_pages"][0]["id"], "bbbbbbbbbbbbbbbbbbbbbbbb")
+                            self.assertEqual(result["changed_pages"][0]["reasons"], ["descriptions_mismatch"])
+                        payload = store.read(page_id="bbbbbbbbbbbbbbbbbbbbbbbb")
+                        self.assertEqual(payload["lines"][1]["text"], remote_pages[1]["lines"][1]["text"])
+
+                        client.read_urls.clear()
+                        repeated = sync_from_cosense(
+                            store, "https://scrapbox.io/fixture/", client=client,
+                            full_reconcile=full_reconcile,
+                        )
+                        self.assertEqual(repeated["changed"], 0)
+                        self.assertEqual(client.read_urls, [])
+                        if not full_reconcile:
+                            self.assertEqual(repeated["stopped_at"]["id"], "bbbbbbbbbbbbbbbbbbbbbbbb")
+                    finally:
+                        store.close()
+
+    def test_sync_does_not_refetch_encoded_previews_after_link_rewrite(self):
+        cases = [
+            ("helpfeel", ["? 参照先は[旧名]です"], ["`? 参照先は[新名]です`"]),
+            ("command", ["$ echo '[旧名]'"], ["`$ echo '[新名]'`"]),
+            ("escaped code", ["code:sample.js", " const name = `旧名`;"], [r"`const name = \`新名\`;`"]),
+            ("closed truncated code", ["code:sample.py", " print('[旧名] and long suffix')"], ["`print('[新名]`"]),
+            ("escaped truncated code", ["code:sample.js", " const name = `旧名 and long suffix`;"],
+             [r"`const name = \`新名`"]),
+        ]
+        for full_reconcile in (False, True):
+            for name, body, descriptions in cases:
+                with self.subTest(name=name, full_reconcile=full_reconcile), tempfile.TemporaryDirectory() as tmpdir:
+                    local_page = {
+                        "id": "bbbbbbbbbbbbbbbbbbbbbbbb", "title": "B", "updated": 10,
+                        "lines": [{"text": text} for text in ["B", *body]],
+                    }
+                    remote_page = deepcopy(local_page)
+                    for line in remote_page["lines"]:
+                        line["text"] = line["text"].replace("旧名", "新名")
+                    manifest = [{
+                        "id": remote_page["id"], "title": "B", "updated": 10,
+                        "linesCount": len(remote_page["lines"]), "descriptions": descriptions,
+                    }]
+                    export_path = Path(tmpdir) / "export.json"
+                    store_path = Path(tmpdir) / "store.sqlite"
+                    export_path.write_text(json.dumps({"name": "fixture", "pages": [local_page]}), encoding="utf-8")
+                    import_export_to_sqlite(export_path, store_path)
+                    client = ManifestClient(manifest, [remote_page])
+                    store = SQLiteStore(store_path)
+                    try:
+                        result = sync_from_cosense(
+                            store, "https://scrapbox.io/fixture/", client=client,
+                            full_reconcile=full_reconcile,
+                        )
+                        self.assertEqual(result["changed"], 1)
+                        self.assertEqual(result["updated"], 1)
+                        self.assertEqual(result["changed_pages"][0]["reasons"], ["descriptions_mismatch"])
+                        self.assertEqual(client.read_urls, ["https://scrapbox.io/fixture/B"])
+
+                        client.read_urls.clear()
+                        repeated = sync_from_cosense(
+                            store, "https://scrapbox.io/fixture/", client=client,
+                            full_reconcile=full_reconcile,
+                        )
+                        self.assertEqual(repeated["changed"], 0)
+                        self.assertEqual(client.read_urls, [])
+                        if not full_reconcile:
+                            self.assertEqual(repeated["stopped_at"]["id"], remote_page["id"])
+                    finally:
+                        store.close()
+
+    def test_sync_detects_description_only_link_rewrite_without_known_rename(self):
+        for full_reconcile in (False, True):
+            with self.subTest(full_reconcile=full_reconcile), tempfile.TemporaryDirectory() as tmpdir:
+                export_path = Path(tmpdir) / "export.json"
+                store_path = Path(tmpdir) / "store.sqlite"
+                export_path.write_text(json.dumps(RENAME_REWRITE_FIXTURE), encoding="utf-8")
+                import_export_to_sqlite(export_path, store_path)
+                remote_pages = deepcopy(RENAME_REWRITE_FIXTURE["pages"])
+                remote_pages[0]["lines"][1]["text"] = "参照先は[新名]です"
+                client = ManifestClient(RENAME_REWRITE_MANIFEST, remote_pages)
+
+                store = SQLiteStore(store_path)
+                try:
+                    result = sync_from_cosense(
+                        store, "https://scrapbox.io/fixture/", client=client,
+                        batch_size=1, full_reconcile=full_reconcile,
+                    )
+
+                    self.assertEqual(result["changed"], 1)
+                    self.assertEqual(result["updated"], 1)
+                    self.assertEqual(result["changed_pages"][0]["reasons"], ["descriptions_mismatch"])
+                    self.assertEqual(client.read_urls, ["https://scrapbox.io/fixture/B"])
+                    self.assertEqual(len(client.list_calls), 2)
+                    page = store.resolve_page("B")
+                    self.assertEqual(page.updated, 10)
+                    lines, _ = store.page_lines(page)
+                    self.assertEqual(lines[1].text, "参照先は[新名]です")
+                    self.assertEqual(lines[1].updated, 10)
+                    self.assertEqual(store.search("新名")[0]["source_title"], "B")
+                    self.assertEqual(store.backlinks("新名")[0].line_text, "参照先は[新名]です")
+                    self.assertEqual(store.search("参照先は[旧名]です"), [])
+
+                    client.read_urls.clear()
+                    repeated = sync_from_cosense(
+                        store, "https://scrapbox.io/fixture/", client=client,
+                        full_reconcile=full_reconcile,
+                    )
+                    self.assertEqual(repeated["changed"], 0)
+                    self.assertEqual(client.read_urls, [])
+                finally:
+                    store.close()
+
+    def test_sync_refreshes_rename_sources_beyond_descriptions_and_recent_boundary(self):
+        for full_reconcile in (False, True):
+            for dry_run in (False, True):
+                with self.subTest(full_reconcile=full_reconcile, dry_run=dry_run), tempfile.TemporaryDirectory() as tmpdir:
+                    fixture = deepcopy(RENAME_REWRITE_FIXTURE)
+                    fixture["pages"][0]["lines"][1]["text"] = "説明文"
+                    fixture["pages"][0]["lines"][2]["text"] = "[旧名] と [旧名]"
+                    fixture["pages"][1]["updated"] = 20
+                    fixture["pages"].append({
+                        "id": "aaaaaaaaaaaaaaaaaaaaaaaa", "title": "旧名",
+                        "created": 1, "updated": 25, "lines": [{"text": "旧名"}],
+                    })
+                    remote_pages = deepcopy(fixture["pages"])
+                    remote_pages[0]["lines"][2]["text"] = "[新名] と [新名]"
+                    remote_pages[2].update(title="新名", updated=30, lines=[{"text": "新名"}])
+                    manifest = deepcopy(RENAME_REWRITE_MANIFEST)
+                    manifest[0]["descriptions"] = ["説明"]
+                    manifest[1]["updated"] = 20
+                    manifest = [
+                        {"id": "aaaaaaaaaaaaaaaaaaaaaaaa", "title": "新名", "updated": 30, "linesCount": 1},
+                        manifest[1], manifest[0],
+                    ]
+                    export_path = Path(tmpdir) / "export.json"
+                    store_path = Path(tmpdir) / "store.sqlite"
+                    export_path.write_text(json.dumps(fixture), encoding="utf-8")
+                    import_export_to_sqlite(export_path, store_path)
+                    client = ManifestClient(manifest, remote_pages)
+
+                    store = SQLiteStore(store_path)
+                    try:
+                        result = sync_from_cosense(
+                            store, "https://scrapbox.io/fixture/", client=client,
+                            full_reconcile=full_reconcile, dry_run=dry_run,
+                        )
+                        self.assertEqual(result["changed"], 2)
+                        self.assertEqual(result["updated"], 0 if dry_run else 2)
+                        self.assertEqual(len(client.list_calls), 1)
+                        self.assertEqual(result["changed_pages"][1]["reasons"], ["renamed_link_target"])
+                        self.assertEqual(client.read_urls, [] if dry_run else [
+                            "https://scrapbox.io/fixture/B",
+                            page_url_for_title("https://scrapbox.io/fixture/", "新名"),
+                        ])
+                        lines, _ = store.page_lines(store.resolve_page("B"))
+                        self.assertEqual(lines[2].text, "[旧名] と [旧名]" if dry_run else "[新名] と [新名]")
+                    finally:
+                        store.close()
+
+    def test_sync_only_refetches_sources_of_the_renamed_spelling(self):
+        def page(page_id, title, updated, *body):
+            return {
+                "id": page_id, "title": title, "updated": updated,
+                "lines": [{"text": text} for text in (title, *body)],
+            }
+
+        sources = {"Straße": "Source sharp S", "Strasse": "Source double S"}
+        pages = {
+            "Straße": page("a" * 24, "Straße", 20),
+            "Strasse": page("b" * 24, "Strasse", 20),
+            "Source sharp S": page("c" * 24, "Source sharp S", 10, "Preview", "[Straße] [Straße]"),
+            "Source double S": page("d" * 24, "Source double S", 10, "Preview", "[/fixture/Strasse]"),
+        }
+        project_url = "https://scrapbox.io/fixture/"
+        for old, other, new in (
+            ("Straße", "Strasse", "Renamed"),
+            ("Strasse", "Straße", "Renamed"),
+            ("Straße", "Strasse", "STRAẞE"),
+        ):
+            for full_reconcile in (False, True):
+                with self.subTest(old=old, new=new, full_reconcile=full_reconcile), tempfile.TemporaryDirectory() as tmp:
+                    export_path = Path(tmp) / "export.json"
+                    store_path = Path(tmp) / "store.sqlite"
+                    export_path.write_text(json.dumps({"name": "fixture", "pages": list(pages.values())}),
+                                           encoding="utf-8")
+                    import_export_to_sqlite(export_path, store_path)
+
+                    remote = deepcopy(pages)
+                    remote[old].update(title=new, updated=30, lines=[{"text": new}])
+                    rewritten = remote[sources[old]]["lines"][-1]
+                    rewritten["text"] = rewritten["text"].replace(old, new)
+                    # Neither the preview nor the timestamp exposes the rewritten source line.
+                    manifest = [
+                        {"id": item["id"], "title": item["title"], "updated": item["updated"],
+                         "linesCount": len(item["lines"]), "descriptions": [line["text"] for line in item["lines"][1:2]]}
+                        for item in sorted(remote.values(), key=lambda item: item["updated"], reverse=True)
+                    ]
+                    denied_source = sources[other]
+                    client = ManifestClient(manifest, remote.values(), read_errors={
+                        denied_source: CosenseCliError(command=["cosense", "readPage"], error_class="permission",
+                                                       message=f"Unexpected read of {denied_source}"),
+                    })
+                    store = SQLiteStore(store_path)
+                    try:
+                        result = sync_from_cosense(store, project_url, client=client, full_reconcile=full_reconcile)
+                        self.assertEqual(client.read_urls.count(page_url_for_title(project_url, denied_source)), 0)
+                        self.assertCountEqual(client.read_urls, [page_url_for_title(project_url, new),
+                                                                page_url_for_title(project_url, sources[old])])
+                        self.assertTrue(result["complete"])
+                        self.assertEqual(result["fetch_order"], "rename-sources-first")
+                        self.assertEqual(result["changed"], 2)
+                        self.assertEqual(result["updated"], 2)
+                        if not full_reconcile:
+                            self.assertEqual(result["stopped_at"]["title"], other)
+                        for title in sources.values():
+                            lines, _ = store.page_lines(store.resolve_page(title))
+                            self.assertEqual(lines[-1].text, remote[title]["lines"][-1]["text"])
+                        client.read_urls.clear()
+                        repeated = sync_from_cosense(store, project_url, client=client, full_reconcile=full_reconcile)
+                        self.assertTrue(repeated["complete"])
+                        self.assertEqual(client.read_urls, [])
+                    finally:
+                        store.close()
+
+    def test_sync_expands_rename_sources_only_for_matching_target_project(self):
+        for full_reconcile in (False, True):
+            for dry_run in (False, True):
+                for source_updated in (20, 21):
+                    with self.subTest(full_reconcile=full_reconcile, dry_run=dry_run,
+                                      source_updated=source_updated), tempfile.TemporaryDirectory() as tmpdir:
+                        fixture = deepcopy(FIXTURE)
+                        fixture["pages"][1]["lines"].extend([
+                            {"text": "説明文"}, {"text": "[/other/A]"},
+                        ])
+                        for page_id, title, updated, link in (
+                            ("c" * 24, "C", 10, "[A] と [/other/A] と [A]"),
+                            ("d" * 24, "D", 5, "[/fixture/A]"),
+                        ):
+                            fixture["pages"].append({
+                                "id": page_id, "title": title, "created": 1, "updated": updated,
+                                "lines": [{"text": title}, {"text": "説明文"}, {"text": link}],
+                            })
+                        remote_pages = deepcopy(fixture["pages"])
+                        remote_pages[0].update(title="A Renamed", updated=30)
+                        remote_pages[0]["lines"][0]["text"] = "A Renamed"
+                        remote_pages[1]["updated"] = source_updated
+                        remote_pages[2]["lines"][2]["text"] = "[A Renamed] と [/other/A] と [A Renamed]"
+                        remote_pages[3]["lines"][2]["text"] = "[/fixture/A Renamed]"
+                        manifest = [
+                            {"id": page["id"], "title": page["title"], "updated": page["updated"],
+                             "linesCount": len(page["lines"])}
+                            for page in remote_pages
+                        ]
+                        for page in manifest[1:]:
+                            page["descriptions"] = ["説明文"]
+                        export_path = Path(tmpdir) / "export.json"
+                        store_path = Path(tmpdir) / "store.sqlite"
+                        export_path.write_text(json.dumps(fixture), encoding="utf-8")
+                        import_export_to_sqlite(export_path, store_path)
+                        client = ManifestClient(manifest, remote_pages, read_errors={
+                            "B": CosenseCliError(command=["cosense", "readPage"], error_class="permission",
+                                                 message="unrelated page must not be fetched"),
+                        } if source_updated == 20 else None)
+
+                        store = SQLiteStore(store_path)
+                        try:
+                            result = sync_from_cosense(
+                                store, "https://scrapbox.io/fixture/", client=client,
+                                full_reconcile=full_reconcile, dry_run=dry_run,
+                            )
+
+                            expected_titles = ["A Renamed"] + (["B"] if source_updated == 21 else []) + ["C", "D"]
+                            self.assertEqual([page["title"] for page in result["changed_pages"]], expected_titles)
+                            self.assertEqual(result["changed"], len(expected_titles))
+                            self.assertEqual(result["updated"], 0 if dry_run else len(expected_titles))
+                            for page in result["changed_pages"]:
+                                if page["title"] in ("C", "D"):
+                                    self.assertEqual(page["reasons"], ["renamed_link_target"])
+                                elif page["title"] == "B":
+                                    self.assertNotIn("renamed_link_target", page["reasons"])
+                            self.assertCountEqual(client.read_urls, [] if dry_run else [
+                                page_url_for_title("https://scrapbox.io/fixture/", title)
+                                for title in expected_titles
+                            ])
+                            self.assertEqual(len(client.list_calls), 1)
+                            for before, after in zip(fixture["pages"][1:], remote_pages[1:]):
+                                lines, _ = store.page_lines(store.resolve_page(before["title"]))
+                                self.assertEqual(lines[2].text, (before if dry_run else after)["lines"][2]["text"])
+
+                            if not dry_run:
+                                client.read_urls.clear()
+                                repeated = sync_from_cosense(
+                                    store, "https://scrapbox.io/fixture/", client=client,
+                                    full_reconcile=full_reconcile,
+                                )
+                                self.assertEqual(repeated["changed"], 0)
+                                self.assertEqual(client.read_urls, [])
+                        finally:
+                            store.close()
+
+    def test_recent_sync_skips_deleted_rename_source_and_persists_other_changes(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            fixture = deepcopy(FIXTURE)
+            fixture["pages"][1]["lines"].append({"text": "[A]"})
+            fixture["pages"].append({
+                "id": "cccccccccccccccccccccccc", "title": "C", "created": 1, "updated": 5,
+                "lines": [{"text": "C"}, {"text": "説明文"}, {"text": "[A]"}],
+            })
+            remote_pages = deepcopy(fixture["pages"])
+            remote_pages[0].update(title="A Renamed", updated=30)
+            remote_pages[0]["lines"][0]["text"] = "A Renamed"
+            remote_pages[2]["lines"][2]["text"] = "[A Renamed]"
+            manifest = [
+                {"id": remote_pages[0]["id"], "title": "A Renamed", "updated": 30, "linesCount": 2},
+                {"id": remote_pages[2]["id"], "title": "C", "updated": 5, "linesCount": 3,
+                 "descriptions": ["説明文"]},
+            ]
+            export_path = Path(tmpdir) / "export.json"
+            store_path = Path(tmpdir) / "store.sqlite"
+            export_path.write_text(json.dumps(fixture), encoding="utf-8")
+            import_export_to_sqlite(export_path, store_path)
+            client = ManifestClient(manifest, [remote_pages[0], remote_pages[2]], read_errors={
+                "B": CosenseCliError(command=["cosense", "readPage"], error_class="page-not-found",
+                                     message="HTTP 404 Not Found"),
+            })
+
+            store = SQLiteStore(store_path)
+            try:
+                result = sync_from_cosense(store, "https://scrapbox.io/fixture/", client=client)
+
+                self.assertEqual(result["changed"], 3)
+                self.assertEqual(result["updated"], 2)
+                self.assertEqual(result["stopped_at"]["title"], "C")
+                self.assertEqual(result["skipped_nonpersistent"], [
+                    {"title": "B", "url": "https://scrapbox.io/fixture/B"},
+                ])
+                self.assertEqual(len(client.list_calls), 1)
+                self.assertEqual(client.read_urls, [
+                    "https://scrapbox.io/fixture/B",
+                    "https://scrapbox.io/fixture/C",
+                    "https://scrapbox.io/fixture/A%20Renamed",
+                ])
+                self.assertEqual(store.cosense_project_page_manifest()[remote_pages[0]["id"]]["title"], "A Renamed")
+                lines, _ = store.page_lines(store.resolve_page("C"))
+                self.assertEqual(lines[2].text, "[A Renamed]")
+                self.assertIsNotNone(store.resolve_page("B"))
+                self.assertEqual(store.project_sync_tombstones(), {})
+
+                client.read_urls.clear()
+                repeated = sync_from_cosense(store, "https://scrapbox.io/fixture/", client=client)
+                self.assertEqual(repeated["changed"], 0)
+                self.assertEqual(repeated["updated"], 0)
+                self.assertEqual(client.read_urls, [])
+            finally:
+                store.close()
+
+    def test_sync_resumes_after_429_while_refreshing_rename_sources(self):
+        project_url = "https://scrapbox.io/fixture/"
+        source_links = {"B": "[Original]", "C": "[Old]"}
+        pages = [{"id": "a" * 24, "title": "Original", "updated": 15, "lines": [{"text": "Original"}]}]
+        for title, link in source_links.items():
+            pages.append({
+                "id": title.lower() * 24, "title": title, "updated": 10,
+                "lines": [{"text": title}, {"text": "Preview"}, {"text": link}],
+            })
+        old_page = {**pages[0], "title": "Old", "updated": 20, "lines": [{"text": "Old"}]}
+        source_urls = {page_url_for_title(project_url, title) for title in source_links}
+
+        class RateLimitSecondSource(ManifestClient):
+            def read_page(self, page_url):
+                if page_url in source_urls and source_urls.intersection(self.read_urls):
+                    title = unquote(page_url.rsplit("/", 1)[-1])
+                    self.read_errors[title] = CosenseCliError(
+                        command=["cosense", "readPage", page_url], error_class="rate-limited",
+                        message="HTTP 429 Too Many Requests",
+                    )
+                return super().read_page(page_url)
+
+        for full_reconcile, new_title in ((False, "New"), (True, "New"), (False, "OLD"), (True, "OLD")):
+            with self.subTest(full_reconcile=full_reconcile, new_title=new_title), tempfile.TemporaryDirectory() as tmpdir:
+                remote = deepcopy(pages)
+                remote[0].update(title=new_title, updated=30, lines=[{"text": new_title}])
+                new_link = f"[{new_title}]"
+                for source in remote[1:]:
+                    source["lines"][-1]["text"] = new_link
+                manifest = [
+                    {"id": page["id"], "title": page["title"], "updated": page["updated"],
+                     "linesCount": len(page["lines"]), "descriptions": [line["text"] for line in page["lines"][1:2]]}
+                    for page in remote
+                ]
+                export_path = Path(tmpdir) / "export.json"
+                store_path = Path(tmpdir) / "store.sqlite"
+                export_path.write_text(json.dumps({"name": "fixture", "pages": pages}), encoding="utf-8")
+                import_export_to_sqlite(export_path, store_path)
+                failing = RateLimitSecondSource(manifest, remote)
+                store = SQLiteStore(store_path)
+                try:
+                    # An older sync saved the target's first rename but left [Original] in B.
+                    store.upsert_cosense_pages([old_page])
+                    self.assertCountEqual([edge.source_title for edge in store.backlinks("Old")], source_links)
+                    result = sync_from_cosense(store, project_url, client=failing,
+                                               full_reconcile=full_reconcile, commit_every=1)
+                finally:
+                    store.close()
+                self.assertFalse(result["complete"])
+                self.assertEqual(result["interrupted"]["error_class"], "rate-limited")
+                self.assertEqual(result["updated"], 1)
+                self.assertCountEqual(failing.read_urls, source_urls)
+                failed_title = result["interrupted"]["title"]
+                self.assertEqual(failing.read_urls[-1], page_url_for_title(project_url, failed_title))
+
+                store = SQLiteStore(store_path)
+                try:
+                    self.assertEqual(store.cosense_project_page_manifest()[pages[0]["id"]]["title"], "Old")
+                    for title, old_link in source_links.items():
+                        lines, _ = store.page_lines(store.resolve_page(title))
+                        self.assertEqual(lines[-1].text, old_link if title == failed_title else new_link)
+
+                    resumed = ManifestClient(manifest, remote)
+                    result = sync_from_cosense(store, project_url, client=resumed,
+                                               full_reconcile=full_reconcile, commit_every=1)
+                    self.assertTrue(result["complete"])
+                    self.assertEqual(result["updated"], 2)
+                    self.assertCountEqual(resumed.read_urls, [page_url_for_title(project_url, title)
+                                                             for title in (failed_title, new_title)])
+                    self.assertEqual(store.cosense_project_page_manifest()[pages[0]["id"]]["title"], new_title)
+                    for title in source_links:
+                        lines, _ = store.page_lines(store.resolve_page(title))
+                        self.assertEqual(lines[-1].text, new_link)
+                finally:
+                    store.close()
+
+    def test_sync_preserves_other_fetch_failures_during_rename_source_expansion(self):
+        cases = [
+            (False, "B", "permission", 20),
+            (False, "A Renamed", "page-not-found", 20),
+            (False, "B", "page-not-found", 21),
+            (True, "B", "page-not-found", 20),
+        ]
+        for full_reconcile, failed_title, error_class, source_updated in cases:
+            with self.subTest(full_reconcile=full_reconcile, failed_title=failed_title,
+                              error_class=error_class, source_updated=source_updated), tempfile.TemporaryDirectory() as tmpdir:
+                fixture = deepcopy(FIXTURE)
+                fixture["pages"][1]["lines"].append({"text": "[A]"})
+                remote_page = deepcopy(fixture["pages"][0])
+                remote_page.update(title="A Renamed", updated=30)
+                remote_page["lines"][0]["text"] = "A Renamed"
+                manifest = [
+                    {"id": remote_page["id"], "title": "A Renamed", "updated": 30, "linesCount": 2},
+                ]
+                if full_reconcile or source_updated > 20:
+                    manifest.append({"id": fixture["pages"][1]["id"], "title": "B",
+                                     "updated": source_updated, "linesCount": 2})
+                export_path = Path(tmpdir) / "export.json"
+                store_path = Path(tmpdir) / "store.sqlite"
+                export_path.write_text(json.dumps(fixture), encoding="utf-8")
+                import_export_to_sqlite(export_path, store_path)
+                error = CosenseCliError(command=["cosense", "readPage"], error_class=error_class,
+                                        message="fetch failed")
+                client = ManifestClient(manifest, [remote_page, fixture["pages"][1]], read_errors={failed_title: error})
+
+                store = SQLiteStore(store_path)
+                try:
+                    result = sync_from_cosense(store, "https://scrapbox.io/fixture/", client=client,
+                                               full_reconcile=full_reconcile)
+                    self.assertFalse(result["complete"])
+                    self.assertEqual(result["interrupted"]["title"], failed_title)
+                    self.assertEqual(result["interrupted"]["error_class"], error_class)
+                    self.assertEqual(store.cosense_project_page_manifest()[remote_page["id"]]["title"], "A")
+                finally:
+                    store.close()
+
     def test_full_reconcile_fetches_missing_renames_and_tombstones_deleted_pages(self):
         with tempfile.TemporaryDirectory() as tmpdir:
             export_path = Path(tmpdir) / "export.json"
             store_path = Path(tmpdir) / "store.sqlite"
-            export_path.write_text(json.dumps(FIXTURE), encoding="utf-8")
+            fixture = deepcopy(FIXTURE)
+            fixture["pages"][1]["lines"].append({"text": "[A]"})
+            export_path.write_text(json.dumps(fixture), encoding="utf-8")
             import_export_to_sqlite(export_path, store_path)
 
             store = SQLiteStore(store_path, project="fixture")
@@ -840,13 +1482,22 @@ class CosenseCliSyncTests(unittest.TestCase):
                 self.assertEqual(result["updated"], 2)
                 self.assertEqual(result["missing_local"], 1)
                 self.assertEqual(result["renamed"], 1)
-                self.assertEqual(result["deleted"], 1)
+                self.assertFalse(result["complete"])
+                self.assertEqual(result["deleted"], 0)
+                self.assertEqual(store.project_sync_tombstones(), {})
+                self.assertIsNotNone(store.resolve_page("B"))
+                self.assertIn("--batch-size 2", result["diagnostic"]["message"])
                 self.assertEqual(result["hosted_line_ids_seen"], 3)
                 self.assertTrue(result["line_id_policy"]["hosted_line_id_persisted"])
                 self.assertEqual(
                     client.read_urls,
                     ["https://scrapbox.io/fixture/A%20Renamed", "https://scrapbox.io/fixture/C"],
                 )
+                confirmed = sync_from_cosense(
+                    store, "https://scrapbox.io/fixture/", client=client, batch_size=2, full_reconcile=True,
+                )
+                self.assertTrue(confirmed["complete"])
+                self.assertEqual(confirmed["deleted"], 1)
 
                 renamed = store.resolve_page("A Renamed")
                 self.assertIsNotNone(renamed)
@@ -1499,8 +2150,82 @@ class ResumableSyncTests(unittest.TestCase):
                 self.assertFalse(result["complete"])
                 self.assertEqual(result["updated"], 1)
                 self.assertEqual(result["tombstoned_pages"], [])
+                self.assertIn("--full-reconcile", result["diagnostic"]["next_actions"][0])
                 self.assertIsNotNone(store.resolve_page("B"))
                 self.assertEqual(store.resolve_page("A Renamed").id, "aaaaaaaaaaaaaaaaaaaaaaaa")
+            finally:
+                store.close()
+
+    def test_recent_retry_survives_ctrl_c_and_reordered_committed_page(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            store_path = self.make_store(tmpdir)
+            store = SQLiteStore(store_path)
+            client = ResumableSyncClient()
+            read_page = client.read_page
+
+            def edit_oldest_then_interrupt(url):
+                if url.endswith("/N3"):
+                    raise KeyboardInterrupt
+                return {**read_page(url), "updated": _iso(180)}
+
+            try:
+                with mock.patch.object(client, "read_page", side_effect=edit_oldest_then_interrupt):
+                    with self.assertRaises(KeyboardInterrupt):
+                        sync_from_cosense(store, "https://scrapbox.io/fixture/", client=client)
+            finally:
+                store.close()
+
+            store = SQLiteStore(store_path)
+            try:
+                pages = client.list_pages("", sort="updated", limit=10, skip=0)["pages"]
+                newest = {**pages.pop(3), "updated": _iso(180)}
+                pages.insert(0, newest)
+
+                def list_updated(url, *, sort, limit, skip):
+                    return {"pages": pages[skip:skip + limit]}
+
+                with mock.patch.object(client, "list_pages", side_effect=list_updated):
+                    result = sync_from_cosense(store, "https://scrapbox.io/fixture/", client=client, batch_size=1)
+                self.assertTrue(result["complete"])
+                self.assertEqual(client.read_titles, ["N4", "N3", "N2", "N1"])
+            finally:
+                store.close()
+
+    def test_recent_retry_preserves_unseen_pages_until_full_reconciliation(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            store = SQLiteStore(self.make_store(tmpdir))
+            try:
+                url = "https://scrapbox.io/fixture/"
+                failed = sync_from_cosense(store, url, client=ResumableSyncClient(fail_on={"N2"}))
+                self.assertFalse(failed["complete"])
+                client = ResumableSyncClient()
+                before = store.metadata()
+                preview = sync_from_cosense(store, url, client=client, dry_run=True, limit=1)
+                self.assertFalse(preview["complete"])
+                self.assertEqual(store.metadata(), before)
+                limited = sync_from_cosense(store, url, client=client, limit=1)
+                self.assertEqual(limited["inspected"], 1)
+                self.assertEqual(client.read_titles, ["N1"])
+                self.assertFalse(limited["complete"])
+                with mock.patch.object(client, "list_pages", return_value={"pages": [], "count": 0}):
+                    missing = sync_from_cosense(store, url, client=client)
+                    self.assertEqual(missing["diagnostic"]["type"], "recent_sync_pages_not_listed")
+                    reconciled = sync_from_cosense(store, url, full_reconcile=True, client=client)
+                    self.assertTrue(reconciled["complete"])
+                    self.assertTrue(sync_from_cosense(store, url, client=client)["complete"])
+            finally:
+                store.close()
+
+    def test_replacing_project_discards_its_old_sync_plan(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            store = SQLiteStore(self.make_store(tmpdir))
+            try:
+                url = "https://scrapbox.io/fixture/"
+                client = ResumableSyncClient(fail_on={"N2"})
+                self.assertFalse(sync_from_cosense(store, url, client=client)["complete"])
+                store.replace_project_with_cosense_pages("fixture", [])
+                with mock.patch.object(client, "list_pages", return_value={"pages": [], "count": 0}):
+                    self.assertTrue(sync_from_cosense(store, url, client=client)["complete"])
             finally:
                 store.close()
 

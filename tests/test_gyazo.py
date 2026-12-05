@@ -58,6 +58,7 @@ class GyazoTests(unittest.TestCase):
         unavailable = HTTPError('https://api.gyazo.com/', 503, 'unavailable', {}, None)
         with patch('grasp.gyazo.download', side_effect=unavailable):
             result = self.cache.fetch(limit=1, page_id='two')
+        self.assertTrue(unavailable.closed)
         self.assertEqual(result['failed_this_run'], 1)
         self.assertEqual(result['states'], {'failed': 1, 'pending': 1})
         self.assertEqual(self.cache.records(image_ids=[A])[0]['error'], 'http_503')

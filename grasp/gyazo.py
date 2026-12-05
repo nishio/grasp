@@ -240,7 +240,10 @@ class ImageCache:
                 self.save_bytes(image_id, data, 'network:' + url)
                 fetched += 1
             except (HTTPError, URLError, OSError, ValueError, TimeoutError) as error:
-                status = error.code if isinstance(error, HTTPError) else None
+                status = None
+                if isinstance(error, HTTPError):
+                    status = error.code
+                    error.close()
                 reason = f'http_{status}' if status else ('timeout' if isinstance(error, TimeoutError) else str(error)[:250])
                 with self.db:
                     self.db.execute("UPDATE assets SET status='failed',error=?,http_status=?,checked_at=? WHERE image_id=?", (reason, status, time.time(), image_id))
