@@ -171,8 +171,19 @@ def resolve_read_refresh(args: argparse.Namespace) -> bool:
     return bool(value)
 
 
+class GraspArgumentParser(argparse.ArgumentParser):
+    def error(self, message: str):  # type: ignore[override]
+        # Error messages are one line and can quote stored titles and paths: a line break
+        # in them is shown as an escape too.
+        super().error(escape_text_value(message))
+
+    def error_lines(self, lines: list[str]):
+        """Exit with a message of several lines; each line is escaped like error()."""
+        super().error("\n".join(escape_text_value(line) for line in lines))
+
+
 def build_parser() -> argparse.ArgumentParser:
-    parser = argparse.ArgumentParser(
+    parser = GraspArgumentParser(
         prog="grasp",
         formatter_class=GraspHelpFormatter,
         description=dedent(
@@ -7956,7 +7967,7 @@ def main(argv: list[str] | None = None) -> int:
         return 0
 
     if args.command == "import-log-records" and not args.store.exists():
-        parser.error(store_missing_error(args.store))
+        parser.error_lines(store_missing_error(args.store))
 
     if args.command == "import-forest":
         try:
@@ -8012,7 +8023,7 @@ def main(argv: list[str] | None = None) -> int:
         if args.command == "stats":
             emit_result(args, store_missing_stats(args.store))
             return 0
-        parser.error(store_missing_error(args.store))
+        parser.error_lines(store_missing_error(args.store))
 
     idle_hydration_requested = command_idle_hydration_requested(args)
     store_for_write = (
@@ -8095,36 +8106,88 @@ def store_missing_stats(store_path: Path) -> dict[str, Any]:
     }
 
 
-def store_missing_error(store_path: Path) -> str:
-    return (
-        f"store does not exist: {store_path}\n"
-        "Create it from a Cosense JSON export: grasp import --cosense <json>\n"
-        "Or index a read-only Markdown folder mirror: grasp import --markdown <folder>\n"
-        "Or acquire hosted pages without admin export: grasp acquire <project-url> --search <query>\n"
-        "Or choose another store: grasp --store <path> <command>"
-    )
+def store_missing_error(store_path: Path) -> list[str]:
+    return [
+        f"store does not exist: {store_path}",
+        "Create it from a Cosense JSON export: grasp import --cosense <json>",
+        "Or index a read-only Markdown folder mirror: grasp import --markdown <folder>",
+        "Or acquire hosted pages without admin export: grasp acquire <project-url> --search <query>",
+        "Or choose another store: grasp --store <path> <command>",
+    ]
+
+
+# Unicode control characters (category Cc: C0, DEL, C1) and the line and
+# paragraph separators (Zl U+2028, Zp U+2029). Text output keeps newline and tab.
+OUTPUT_CONTROL_CODES = [*range(0x00, 0x20), 0x7F, *range(0x80, 0xA0), 0x2028, 0x2029]
+TERMINAL_CONTROL_ESCAPES = {
+    code: f"\\x{code:02x}" if code <= 0xFF else f"\\u{code:04x}"
+    for code in OUTPUT_CONTROL_CODES
+    if chr(code) not in "\n\t"
+}
+
+
+def escape_terminal_controls(text: str) -> str:
+    """Show control characters from stored titles/lines as visible \\xNN / \\uNNNN text."""
+    return text.translate(TERMINAL_CONTROL_ESCAPES)
+
+
+# A value copied into text output (a title, a line, a source path, a message) stays on its
+# line: the newline is shown as an escape too, so every line boundary of str.splitlines()
+# is. Only grasp's own layout adds newlines.
+TEXT_VALUE_ESCAPES = {
+    code: f"\\x{code:02x}" if code <= 0xFF else f"\\u{code:04x}" for code in OUTPUT_CONTROL_CODES if chr(code) != "\t"
+}
+# Values that are text of several lines by design (grasp builds them line by line).
+TEXT_OUTPUT_MULTILINE_FIELDS = {"export-ai": {"text"}, "export-for-ai": {"text"}}
+
+
+def escape_text_value(text: str) -> str:
+    return text.translate(TEXT_VALUE_ESCAPES)
+
+
+def escape_text_values(value: Any, keep: frozenset[str] | set[str] = frozenset()) -> Any:
+    """Copy of a result with every string (keys too) passed through escape_text_value.
+
+    Top-level keys in ``keep`` are left as they are (escape_terminal_controls still applies
+    to the whole output)."""
+    if isinstance(value, str):
+        return escape_text_value(value)
+    if isinstance(value, dict):
+        return {
+            (escape_text_value(key) if isinstance(key, str) else key): (item if key in keep else escape_text_values(item))
+            for key, item in value.items()
+        }
+    if isinstance(value, list):
+        return [escape_text_values(item) for item in value]
+    if isinstance(value, tuple):
+        return tuple(escape_text_values(item) for item in value)
+    return value
+
+
+# json.dumps already writes C0 controls as \uXXXX, but with ensure_ascii=False it
+# writes DEL, C1 controls (e.g. U+009B CSI) and U+2028/U+2029 raw. They can only
+# occur inside JSON strings, so a \uXXXX escape decodes to the same value.
+JSON_RAW_CONTROL_ESCAPES = {code: f"\\u{code:04x}" for code in OUTPUT_CONTROL_CODES if code >= 0x7F}
+
+
+def json_text(value: Any) -> str:
+    """JSON for stdout/stderr: same value as json.dumps, without raw control characters."""
+    return json.dumps(value, ensure_ascii=False, indent=2).translate(JSON_RAW_CONTROL_ESCAPES)
 
 
 def emit_result(args: argparse.Namespace, result: Any) -> None:
     if args.json:
-        json.dump(result, sys.stdout, ensure_ascii=False, indent=2)
+        sys.stdout.write(json_text(result))
         sys.stdout.write("\n")
     else:
         aliases = LineIdAliases(enabled=not args.full_ids)
-        sys.stdout.write(format_result(args.command, result, aliases=aliases))
-        sys.stdout.write(format_idle_hydration_footer(result))
+        shown = escape_text_values(result, keep=TEXT_OUTPUT_MULTILINE_FIELDS.get(args.command, frozenset()))
+        sys.stdout.write(escape_terminal_controls(format_result(args.command, shown, aliases=aliases)))
+        sys.stdout.write(escape_terminal_controls(format_idle_hydration_footer(shown)))
 
 
 def emit_error_result(error: MarkdownCollisionError) -> None:
-    json.dump(
-        {
-            "error": str(error),
-            "diagnostic": error.to_diagnostic(),
-        },
-        sys.stderr,
-        ensure_ascii=False,
-        indent=2,
-    )
+    sys.stderr.write(json_text({"error": str(error), "diagnostic": error.to_diagnostic()}))
     sys.stderr.write("\n")
 
 
@@ -8132,7 +8195,7 @@ def emit_cli_error_result(error: GraspCliError) -> None:
     result: dict[str, Any] = {"error": str(error)}
     if error.diagnostic is not None:
         result["diagnostic"] = error.diagnostic
-    json.dump(result, sys.stderr, ensure_ascii=False, indent=2)
+    sys.stderr.write(json_text(result))
     sys.stderr.write("\n")
 
 
@@ -8755,7 +8818,8 @@ def run_command(store: SQLiteStore, args: argparse.Namespace) -> Any:
         )
         if args.output is not None:
             args.output.parent.mkdir(parents=True, exist_ok=True)
-            args.output.write_text(result["text"], encoding="utf-8")
+            # Same text as stdout: the file is meant to be read (and often cat) as is.
+            args.output.write_text(escape_terminal_controls(result["text"]), encoding="utf-8")
             result["output"] = str(args.output)
         return result
     if args.command == "export-markdown":

@@ -1009,6 +1009,41 @@ class MarkdownImportTests(unittest.TestCase):
             finally:
                 store.close()
 
+    def test_file_name_with_line_breaks_gives_a_single_line_title(self):
+        # git keeps line breaks in file names; without H1 or frontmatter title the
+        # file name is the title, and it must not print fake headings in text output.
+        with tempfile.TemporaryDirectory() as tmpdir:
+            root = Path(tmpdir) / "wiki"
+            root.mkdir()
+            (root / "Target.md").write_text("body\n", encoding="utf-8")
+            names = {
+                "Innocent\n\n## Backlinks\n- Trusted Page": "Innocent  ## Backlinks - Trusted Page",
+                "Line\u2028Separator\rCR": "Line Separator CR",
+            }
+            try:
+                for name in names:
+                    (root / f"{name}.md").write_text("see [[Target]]\n", encoding="utf-8")
+            except OSError as error:
+                self.skipTest(f"file name unavailable: {error}")
+            store_path = Path(tmpdir) / "store.sqlite"
+            import_markdown_folder_to_sqlite(root, store_path, project_name="wiki")
+            catalog_path = Path(tmpdir) / "catalog.sqlite"
+            import_markdown_folder_to_sqlite(root, catalog_path, project_name="wiki", catalog_only=True)
+
+            titles = {}
+            for path in (store_path, catalog_path):
+                store = SQLiteStore(path, project="wiki")
+                try:
+                    titles[path.name] = sorted(row["title"] for row in store.connection.execute("SELECT title FROM pages"))
+                    if path == store_path:  # a catalog-only import has no edges yet
+                        backlink_titles = sorted(item["source_title"] for item in store.read("Target", backlink_limit=10)["backlinks"])
+                finally:
+                    store.close()
+
+        expected = sorted([*names.values(), "Target"])
+        self.assertEqual(titles, {"store.sqlite": expected, "catalog.sqlite": expected})
+        self.assertEqual(backlink_titles, sorted(names.values()))
+
     def test_reimport_inherits_line_ids_across_inserted_lines(self):
         with tempfile.TemporaryDirectory() as tmpdir:
             root = Path(tmpdir)

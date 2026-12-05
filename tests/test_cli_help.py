@@ -5,10 +5,11 @@ import subprocess
 import sys
 import tempfile
 import time
+import unicodedata
 import unittest
 from pathlib import Path
 
-from grasp.cli import detect_concurrent_page_update_overwrites
+from grasp.cli import detect_concurrent_page_update_overwrites, escape_terminal_controls, json_text
 
 
 COMMANDS = [
@@ -817,6 +818,276 @@ class CliHelpTests(unittest.TestCase):
         self.assertEqual(result["mode"], "literal")
         self.assertEqual(result["scope"], "line")
         self.assertIsNone(result["recovery_hints"])
+
+    def test_text_output_shows_terminal_control_characters_as_visible_escapes(self):
+        title = "Notes\x1b]0;set-title\x07"
+        body = "hello \x1b[2J\x9b31m\x9d52;c;x\x9c\x7f\x00\tend"
+        fixture = {
+            "name": "fixture",
+            "displayName": "fixture",
+            "exported": 1,
+            "users": [],
+            "pages": [
+                {
+                    "title": title,
+                    "id": "aaaaaaaaaaaaaaaaaaaaaaaa",
+                    "created": 1,
+                    "updated": 1,
+                    "views": 0,
+                    "lines": [
+                        {"text": title, "created": 1, "updated": 1, "userId": "u"},
+                        {"text": body, "created": 1, "updated": 2, "userId": "u"},
+                        {"text": "see [Target]", "created": 1, "updated": 2, "userId": "u"},
+                    ],
+                },
+                {
+                    "title": "Target",
+                    "id": "bbbbbbbbbbbbbbbbbbbbbbbb",
+                    "created": 1,
+                    "updated": 1,
+                    "views": 0,
+                    "lines": [{"text": "Target", "created": 1, "updated": 1, "userId": "u"}],
+                },
+            ],
+        }
+        visible_title = b"Notes\\x1b]0;set-title\\x07"
+        visible_body = b"hello \\x1b[2J\\x9b31m\\x9d52;c;x\\x9c\\x7f\\x00\tend"
+        def strings_in(value: object) -> list[str]:
+            if isinstance(value, str):
+                return [value, *(part for part in value.splitlines())]
+            if isinstance(value, dict):
+                return [text for item in value.values() for text in strings_in(item)]
+            if isinstance(value, list):
+                return [text for item in value for text in strings_in(item)]
+            return []
+
+        raw_controls = [b"\x1b", b"\x07", b"\x7f", b"\x00", b"\xc2\x9b", b"\xc2\x9c", b"\xc2\x9d", b"\xe2\x80\xa8"]
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            export_path = Path(tmpdir) / "export.json"
+            store_path = Path(tmpdir) / "store.sqlite"
+            export_file = Path(tmpdir) / "export-ai.txt"
+            export_path.write_text(json.dumps(fixture, ensure_ascii=False), encoding="utf-8")
+            subprocess.run(
+                [sys.executable, "-m", "grasp", "--store", str(store_path), "import", "--cosense", str(export_path)],
+                check=True,
+                capture_output=True,
+            )
+
+            def grasp(*args: str) -> bytes:
+                # Bytes, not text=True: text mode would turn a raw "\r" into "\n" before we can see it.
+                return subprocess.run(
+                    [sys.executable, "-m", "grasp", "--store", str(store_path), "--project", "fixture", *args],
+                    check=True,
+                    capture_output=True,
+                ).stdout
+
+            commands = {
+                "search": ["search", "hello"],
+                "read": ["read", title],
+                "suggest": ["suggest", "Notes"],
+                "backlinks": ["backlinks", "Target"],
+                "related": ["related", "Target"],
+                "export-ai": ["export-ai", title],
+                "gather": ["gather", "Target"],
+            }
+            outputs = {name: grasp(*args) for name, args in commands.items()}
+            json_outputs = {name: grasp("--json", *args) for name, args in commands.items()}
+            grasp("export-ai", title, "--output", str(export_file))
+            outputs["export-ai --output file"] = export_file.read_bytes()
+
+        for command, stdout in outputs.items():
+            with self.subTest(command=command):
+                for control in raw_controls:
+                    self.assertNotIn(control, stdout)
+                self.assertIn(visible_title, stdout)
+                if command in {"search", "read", "export-ai", "export-ai --output file"}:
+                    self.assertIn(visible_body, stdout)
+        # JSON keeps the exact value; DEL, C1 and U+2028/U+2029 are written as \uXXXX instead of raw bytes.
+        for command, stdout in json_outputs.items():
+            with self.subTest(command=f"--json {command}"):
+                for control in raw_controls:
+                    self.assertNotIn(control, stdout)
+                self.assertIn(title, strings_in(json.loads(stdout.decode("utf-8"))))
+        hit = json.loads(json_outputs["search"].decode("utf-8"))["hits"][0]
+        self.assertEqual(hit["source_title"], title)
+        self.assertEqual(hit["line_text"], body)
+
+    def test_escape_terminal_controls_covers_control_characters_and_line_separators(self):
+        # Unicode category Cc (C0, DEL, C1) and Zl/Zp, except newline and tab.
+        for code in range(0x110000):
+            if 0xD800 <= code <= 0xDFFF:
+                continue
+            char = chr(code)
+            escaped = escape_terminal_controls(f"<{char}>")
+            if char in "\n\t" or unicodedata.category(char) not in {"Cc", "Zl", "Zp"}:
+                self.assertEqual(escaped, f"<{char}>", hex(code))
+            elif code <= 0xFF:
+                self.assertEqual(escaped, f"<\\x{code:02x}>", hex(code))
+            else:
+                self.assertEqual(escaped, f"<\\u{code:04x}>", hex(code))
+
+    def test_json_text_has_no_raw_control_characters_and_keeps_the_value(self):
+        # Every Cc, Zl and Zp character is in the Basic Multilingual Plane.
+        for code in range(0x10000):
+            if 0xD800 <= code <= 0xDFFF:
+                continue
+            value = {"text": f"<{chr(code)}>"}
+            dumped = json_text(value)
+            self.assertEqual(json.loads(dumped), value, hex(code))
+            raw = [char for char in dumped if char != "\n" and unicodedata.category(char) in {"Cc", "Zl", "Zp"}]
+            self.assertEqual(raw, [], hex(code))
+
+    def test_error_output_shows_terminal_control_characters_as_visible_escapes(self):
+        import contextlib
+        import io
+
+        from grasp.cli import GraspCliError, build_parser, emit_cli_error_result
+
+        stderr = io.StringIO()
+        with contextlib.redirect_stderr(stderr), self.assertRaises(SystemExit):
+            build_parser().error("page title Notes\x1b]0;x\x07\u2028end")
+        self.assertIn("Notes\\x1b]0;x\\x07\\u2028end", stderr.getvalue())
+        self.assertNotIn("\x1b", stderr.getvalue())
+        sub_stderr = io.StringIO()
+        with contextlib.redirect_stderr(sub_stderr), self.assertRaises(SystemExit):
+            build_parser().parse_args(["read", "x", "--no-such-option\x1b[2J"])
+        self.assertNotIn("\x1b", sub_stderr.getvalue())
+        json_stderr = io.StringIO()
+        with contextlib.redirect_stderr(json_stderr):
+            emit_cli_error_result(GraspCliError("bad \x9b title\u2029", diagnostic={"title": "x\x85"}))
+        self.assertNotIn("\x9b", json_stderr.getvalue())
+        self.assertNotIn("\u2029", json_stderr.getvalue())
+        self.assertNotIn("\x85", json_stderr.getvalue())
+        self.assertEqual(json.loads(json_stderr.getvalue())["diagnostic"]["title"], "x\x85")
+
+        # Markdown collision errors quote stored titles in --json stderr.
+        from grasp.cli import emit_error_result
+        from grasp.markdown import MarkdownCollisionError
+
+        class Collision(MarkdownCollisionError):
+            def __init__(self) -> None:
+                ValueError.__init__(self, "title collision: Dup\x1b[2J")
+
+            def to_diagnostic(self) -> dict:
+                return {"titles": ["Dup\x1b[2J", "Dup\x9b31m"]}
+
+        collision_stderr = io.StringIO()
+        with contextlib.redirect_stderr(collision_stderr):
+            emit_error_result(Collision())
+        for control in ("\x1b", "\x9b"):
+            self.assertNotIn(control, collision_stderr.getvalue())
+        self.assertEqual(json.loads(collision_stderr.getvalue())["diagnostic"]["titles"], ["Dup\x1b[2J", "Dup\x9b31m"])
+
+    def test_text_output_keeps_its_lines_whatever_a_markdown_path_holds(self):
+        # Invariant: a value from the store (here the source path of a Markdown page, whose folder
+        # name holds a line boundary or a control character) cannot add lines or headings to text
+        # output or to an error message. Each output is compared with the same vault where the
+        # character is "_".
+        import contextlib
+        import io
+        import warnings
+
+        from grasp.cli import main
+
+        materials = ["\n", "\r\n", "\r", "\v", "\f", "\x1c", "\x1d", "\x1e", "\x85", "\u2028", "\u2029", "\x1b", "\x07", "\x7f", "\x9b"]
+
+        def run(*argv: str) -> str:
+            stdout, stderr = io.StringIO(), io.StringIO()
+            # ResourceWarnings from garbage collection (other tests' connections) would also
+            # land in the captured stderr and change its line count.
+            with warnings.catch_warnings(), contextlib.redirect_stdout(stdout), contextlib.redirect_stderr(stderr):
+                warnings.simplefilter("ignore", ResourceWarning)
+                try:
+                    main(["--idle-hydrate-seconds", "0", *argv])
+                except SystemExit:
+                    pass
+            return stdout.getvalue() + stderr.getvalue()
+
+        def outputs(root: Path, separator) -> list[str]:
+            vault = root / "vault"
+            vault.mkdir(parents=True)
+            (vault / "Target.md").write_text("# Target\nbody\n", encoding="utf-8")
+            folders = []
+            for index, material in enumerate(materials):
+                folder = vault / f"m{index}{separator(material)}## Backlinks{separator(material)}end"
+                folder.mkdir()
+                (folder / f"Note{index}.md").write_text(f"# Note{index}\nsee [[Target]]\n", encoding="utf-8")
+                folders.append(folder)
+            result = []
+            catalog = ["--store", str(root / "catalog.sqlite"), "--project", "v"]
+            run(*catalog, "import", "--markdown", str(vault), "--catalog-only")
+            result += [run(*catalog, "read", f"Note{index}", "--hydrate") for index in range(len(materials))]
+            hydrate = ["--store", str(root / "hydrate.sqlite"), "--project", "v"]
+            run(*hydrate, "import", "--markdown", str(vault), "--catalog-only")
+            result.append(run(*hydrate, "hydrate-markdown", "--limit", "100"))
+            full = ["--store", str(root / "full.sqlite"), "--project", "v"]
+            run(*full, "import", "--markdown", str(vault))
+            for index, folder in enumerate(folders):
+                note = folder / f"Note{index}.md"
+                note.write_text(f"# Note{index}\nsee [[Target]]\nmore\n", encoding="utf-8")
+                os.utime(note, (time.time() + 10, time.time() + 10))
+            result += [run(*full, "read", f"Note{index}", "--refresh") for index in range(len(materials))]
+            result += [run(*full, command, "Target") for command in ("backlinks", "related", "read", "export-ai")]
+            # Error messages quote the path of a file that is gone.
+            missing = ["--store", str(root / "missing.sqlite"), "--project", "v"]
+            run(*missing, "import", "--markdown", str(vault), "--catalog-only")
+            for folder in folders:
+                for child in folder.iterdir():
+                    child.unlink()
+                folder.rmdir()
+            result += [run(*missing, "read", f"Note{index}", "--hydrate") for index in range(len(materials))]
+            return result
+
+        def shape(text: str) -> tuple[int, int]:
+            lines = text.splitlines()
+            return len(lines), sum(line.startswith("#") for line in lines)
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            try:
+                with_materials = outputs(Path(tmpdir) / "materials", lambda material: material)
+            except OSError as error:
+                self.skipTest(f"file name unavailable: {error}")
+            plain = outputs(Path(tmpdir) / "plain", lambda material: "_")
+        self.assertEqual(len(with_materials), len(plain))
+        self.assertTrue(any("Backlinks" in text for text in with_materials))
+        # The export-ai text is built line by line by grasp and keeps its lines.
+        self.assertIn("\n<PageList>\n", with_materials[-1 - len(materials)])
+        for index, (text, plain_text) in enumerate(zip(with_materials, plain)):
+            with self.subTest(output=index, text=text):
+                self.assertEqual(shape(text), shape(plain_text), plain_text)
+                raw = [char for char in text if char not in "\n\t" and unicodedata.category(char) in {"Cc", "Zl", "Zp"}]
+                self.assertEqual(raw, [])
+
+    def test_error_messages_and_subcommand_errors_keep_one_line(self):
+        import contextlib
+        import io
+
+        from grasp.cli import build_parser
+
+        def error_text(action) -> str:
+            stderr = io.StringIO()
+            with contextlib.redirect_stderr(stderr), self.assertRaises(SystemExit):
+                action()
+            return stderr.getvalue()
+
+        message = error_text(lambda: build_parser().error("path a\nb\r\nc\u2028d\x1b]0;x\x07"))
+        # grasp's own messages of several lines keep their lines; a value in a line cannot add one.
+        several = error_text(lambda: build_parser().error_lines(["store does not exist: a\nb", "Create it: grasp import"]))
+        self.assertEqual(several.splitlines()[-2:], ["grasp: error: store does not exist: a\\x0ab", "Create it: grasp import"])
+        self.assertEqual(message.splitlines()[-1], "grasp: error: path a\\x0ab\\x0d\\x0ac\\u2028d\\x1b]0;x\\x07")
+        # The subcommand's own parser reports an ambiguous option with the argument as typed
+        # (most other argparse messages quote values with repr()).
+        sub = error_text(lambda: build_parser().parse_args(["read", "x", "--line=1\n2\x1b[2J"]))
+        self.assertIn("grasp read: error: ambiguous option: --line=1\\x0a2\\x1b[2J could match", sub)
+        self.assertNotIn("\x1b", sub)
+
+    def test_json_output_writes_readable_characters_as_they_are(self):
+        value = {"title": "日本語 ページ é 😀", "path": "notes/メモ.md"}
+        dumped = json_text(value)
+        self.assertIn("日本語 ページ é 😀", dumped)
+        self.assertIn("notes/メモ.md", dumped)
+        self.assertEqual(json.loads(dumped), value)
 
     def test_search_boolean_json_supports_page_scope(self):
         fixture = {

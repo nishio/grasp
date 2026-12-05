@@ -23,6 +23,16 @@ def normalize_title(title: str) -> str:
     return WHITESPACE_RE.sub(" ", title.strip().casefold())
 
 
+# The line boundaries of str.splitlines(): LF, VT, FF, CR, FS, GS, RS, NEL,
+# LINE SEPARATOR and PARAGRAPH SEPARATOR, with CRLF counted as one.
+LINE_BOUNDARY_RE = re.compile(r"\r\n|[\n\v\f\r\x1c\x1d\x1e\x85\u2028\u2029]")
+
+
+def single_line_text(text: str) -> str:
+    """Titles and Cosense lines are single lines; replace each line boundary with one space."""
+    return LINE_BOUNDARY_RE.sub(" ", text)
+
+
 def is_internal_cosense_link(content: str) -> bool:
     """Return True when a single-bracket Cosense token is an internal page link."""
     token = content.strip()
@@ -430,14 +440,14 @@ class CosenseStore:
 
         for page_data in data.get("pages", []):
             page_id = str(page_data["id"])
-            title = str(page_data["title"])
+            title = single_line_text(str(page_data["title"]))
             norm_title = normalize_title(title)
             def _parse_line(line_data: dict | str, line_index: int) -> Line:
                 if isinstance(line_data, str):
                     return Line(
                         line_id=f"{page_id}:{line_index}",
                         index=line_index,
-                        text=line_data,
+                        text=single_line_text(line_data),
                         created=None,
                         updated=None,
                         user_id=None,
@@ -445,7 +455,7 @@ class CosenseStore:
                 return Line(
                     line_id=f"{page_id}:{line_index}",
                     index=line_index,
-                    text=str(line_data.get("text", "")),
+                    text=single_line_text(str(line_data.get("text", ""))),
                     created=line_data.get("created"),
                     updated=line_data.get("updated"),
                     user_id=line_data.get("userId"),

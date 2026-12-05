@@ -9,7 +9,7 @@ import unicodedata
 from typing import Any
 from urllib.parse import unquote, urlsplit
 
-from .cosense import Edge, Line, Page, normalize_title, parse_cosense_hash_tag
+from .cosense import Edge, Line, Page, normalize_title, parse_cosense_hash_tag, single_line_text
 
 
 @dataclass(frozen=True)
@@ -306,7 +306,8 @@ def markdown_page_id(relative_path: Path) -> str:
 
 
 def markdown_title(path: Path) -> str:
-    return path.stem
+    # A file name can contain line breaks (git keeps them); a page title cannot.
+    return single_line_text(path.stem)
 
 
 def first_markdown_h1_title(lines: list[str]) -> str | None:
