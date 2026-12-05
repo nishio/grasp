@@ -72,6 +72,8 @@ grasp --project my-cosense sync https://scrapbox.io/project/ --full-reconcile --
 
 `sync` は full mirror の保守用 path です。既定では最近更新された hosted pages だけを差分 upsert します。`--full-reconcile` は hosted manifest 全体を比較し、古い missing page、rename、hosted 側 delete tombstone を検出します。
 
+通常同期は、更新順の一覧を先頭から調べ、「前回確かめた時点」（`verified_through`、hosted の更新時刻）以下で手元と変わらないページに当たったところで止まります。この時点は import（export の中で最も新しい更新時刻）と、最後まで調べて中断しなかった sync が記録します。新しいページが手元で最新でも、その下にある古い更新まで届きます（`--limit` で途中まで調べた回の後、中断した全件照合の後、全件照合の最中に編集された後）。`--limit` に先に達した回は `complete=false`（`sync_limit_reached`）で、時点を進めません。時点の記録が無い古い store では、従来どおり最初の変わらないページで止まり、`sync_without_verified_point` を返します。一度 `--full-reconcile` を流すと時点が記録されます。通常同期は削除を調べません。時刻も行数も変わらない編集は全件照合でも見落とせます。
+
 partial corpus は `sync` ではなく、同じ `acquire` criteria の再実行で更新します。`sync` は partial acquisition namespace では mutation せず diagnostic を返します。`refresh-page` は partial namespace に既にある page の更新だけを許し、slice 外 page の追加を拒否します。hosted `lines[].id` は local `line_id` に混ぜず `external_line_id` として保存し、grasp 側の `page.id:line-index` locator を維持します。
 
 ## cross-project refs を seed にする
