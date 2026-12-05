@@ -6778,6 +6778,148 @@ class CliHelpTests(unittest.TestCase):
         self.assertEqual(replay_text, "# Log\n")
         self.assertEqual(replay_result["written_files"], ["Log.md"])
 
+    def test_write_page_refuses_dangling_symlink_projection_target(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            root = Path(tmpdir) / "wiki"
+            outside = Path(tmpdir) / "outside"
+            root.mkdir()
+            outside.mkdir()
+            (root / "A.md").write_text("# A\n", encoding="utf-8")
+            store_path = Path(tmpdir) / "store.sqlite"
+            subprocess.run(
+                [sys.executable, "-m", "grasp", "--store", str(store_path), "import", "--markdown", str(root), "--project", "wiki"],
+                check=True,
+                text=True,
+                capture_output=True,
+            )
+            dangling_target = outside / "created-through-link.md"
+            (root / "A.md").unlink()
+            try:
+                (root / "A.md").symlink_to(dangling_target)
+            except (OSError, NotImplementedError) as error:
+                self.skipTest(f"symlink unavailable: {error}")
+            completed = subprocess.run(
+                [
+                    sys.executable,
+                    "-m",
+                    "grasp",
+                    "--json",
+                    "--store",
+                    str(store_path),
+                    "--project",
+                    "wiki",
+                    "write-page",
+                    "A",
+                    "--line",
+                    "# A",
+                    "--line",
+                    "- replaced",
+                    "--output",
+                    str(root),
+                    "--no-journal",
+                ],
+                text=True,
+                capture_output=True,
+            )
+            created = dangling_target.exists()
+
+        self.assertNotEqual(completed.returncode, 0)
+        self.assertIn("not a regular file", completed.stderr)
+        self.assertFalse(created)
+
+    def test_write_page_create_refuses_path_outside_output(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            root = Path(tmpdir) / "wiki"
+            root.mkdir()
+            (root / "A.md").write_text("# A\n", encoding="utf-8")
+            store_path = Path(tmpdir) / "store.sqlite"
+            subprocess.run(
+                [sys.executable, "-m", "grasp", "--store", str(store_path), "import", "--markdown", str(root), "--project", "wiki"],
+                check=True,
+                text=True,
+                capture_output=True,
+            )
+            results = {}
+            for name, path in {"parent": "../escape.md", "nested-parent": "sub/../../escape2.md", "absolute": str(Path(tmpdir) / "abs.md")}.items():
+                results[name] = subprocess.run(
+                    [
+                        sys.executable,
+                        "-m",
+                        "grasp",
+                        "--store",
+                        str(store_path),
+                        "--project",
+                        "wiki",
+                        "write-page",
+                        f"New {name}",
+                        "--create",
+                        "--path",
+                        path,
+                        "--line",
+                        "# New",
+                        "--output",
+                        str(root),
+                        "--no-journal",
+                    ],
+                    text=True,
+                    capture_output=True,
+                )
+            created = sorted(path.name for path in Path(tmpdir).glob("*.md"))
+
+        for name, completed in results.items():
+            with self.subTest(path=name):
+                self.assertNotEqual(completed.returncode, 0)
+                self.assertIn("unsafe Markdown projection path", completed.stderr)
+        self.assertEqual(created, [])
+
+    def test_replay_journal_refuses_source_paths_outside_output(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            root = Path(tmpdir) / "wiki"
+            root.mkdir()
+            (root / "A.md").write_text("# A\n", encoding="utf-8")
+            store_path = Path(tmpdir) / "store.sqlite"
+            journal_path = Path(tmpdir) / "events.jsonl"
+            subprocess.run(
+                [
+                    sys.executable, "-m", "grasp", "--json", "--store", str(store_path),
+                    "adopt-markdown", str(root), "--project", "wiki", "--journal", str(journal_path),
+                ],
+                check=True,
+                text=True,
+                capture_output=True,
+            )
+            events = [json.loads(line) for line in journal_path.read_text(encoding="utf-8").splitlines()]
+            results = {}
+            source_paths = {
+                "parent": "../escape.md",
+                "parent in the middle": "sub/../../escape.md",
+                "absolute": str(Path(tmpdir) / "abs.md"),
+            }
+            for name, source_path in source_paths.items():
+                tampered = Path(tmpdir) / f"tampered-{name}.jsonl"
+                rewritten = []
+                for event in events:
+                    event = json.loads(json.dumps(event))
+                    if event["payload"].get("source_path") == "A.md":
+                        event["payload"]["source_path"] = source_path
+                    rewritten.append(json.dumps(event))
+                tampered.write_text("\n".join(rewritten) + "\n", encoding="utf-8")
+                results[name] = subprocess.run(
+                    [
+                        sys.executable, "-m", "grasp", "--json", "--project", "wiki",
+                        "replay-journal", "--journal", str(tampered), "--output", str(Path(tmpdir) / f"replay-{name}"),
+                    ],
+                    text=True,
+                    capture_output=True,
+                )
+            created = sorted(path.name for path in Path(tmpdir).glob("*.md"))
+
+        for name, completed in results.items():
+            with self.subTest(source_path=name):
+                self.assertNotEqual(completed.returncode, 0)
+                self.assertIn("unsafe journal source_path", completed.stderr)
+        self.assertEqual(created, [])
+
     def test_projection_export_failure_no_journal_reports_rollback_diagnostic(self):
         with tempfile.TemporaryDirectory() as tmpdir:
             root = Path(tmpdir) / "wiki"
@@ -6972,6 +7114,163 @@ class CliHelpTests(unittest.TestCase):
         self.assertEqual([row[0] for row in sqlite_event_rows], [])
         self.assertEqual([line["text"] for line in peek_result["lines"]], ["# A"])
         self.assertEqual(page_text, "# A\n")
+
+    def test_write_command_refuses_unwritable_journal_parent_before_mutation(self):
+        if hasattr(os, "geteuid") and os.geteuid() == 0:
+            self.skipTest("root bypasses directory write permissions")
+        with tempfile.TemporaryDirectory() as tmpdir:
+            root = Path(tmpdir) / "wiki"
+            root.mkdir()
+            (root / "A.md").write_text("# A\n", encoding="utf-8")
+            store_path = Path(tmpdir) / "store.sqlite"
+            locked_dir = Path(tmpdir) / "locked"
+            locked_dir.mkdir()
+            journal_path = locked_dir / "events.jsonl"
+            subprocess.run(
+                [sys.executable, "-m", "grasp", "--store", str(store_path), "import", "--markdown", str(root), "--project", "wiki"],
+                check=True,
+                text=True,
+                capture_output=True,
+            )
+            locked_dir.chmod(0o555)
+            try:
+                failed_completed = subprocess.run(
+                    [
+                        sys.executable,
+                        "-m",
+                        "grasp",
+                        "--json",
+                        "--store",
+                        str(store_path),
+                        "--project",
+                        "wiki",
+                        "write-page",
+                        "A",
+                        "--line",
+                        "# A",
+                        "--line",
+                        "- blocked",
+                        "--output",
+                        str(root),
+                        "--journal",
+                        str(journal_path),
+                    ],
+                    text=True,
+                    capture_output=True,
+                )
+            finally:
+                locked_dir.chmod(0o755)
+            connection = sqlite3.connect(store_path)
+            try:
+                event_types = [row[0] for row in connection.execute("SELECT event_type FROM events ORDER BY event_sequence")]
+            finally:
+                connection.close()
+            page_text = (root / "A.md").read_text(encoding="utf-8")
+
+        self.assertEqual(failed_completed.returncode, 2, failed_completed.stderr)
+        diagnostic = json.loads(failed_completed.stderr)["diagnostic"]
+        self.assertEqual(diagnostic["type"], "journal_append_preflight_failed")
+        self.assertEqual(diagnostic["reason"], f"journal parent directory is not writable: {locked_dir}")
+        self.assertFalse(diagnostic["store_mutated"])
+        self.assertEqual(event_types, [])
+        self.assertEqual(page_text, "# A\n")
+
+    def test_each_write_command_refuses_unappendable_journal_before_mutation(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            root = Path(tmpdir) / "wiki"
+            root.mkdir()
+            (root / "A.md").write_text("# A\n- one\n", encoding="utf-8")
+            (root / "Log.md").write_text("# Log\n\n## [2026-06-28 10:00] test | first\n", encoding="utf-8")
+            store_path = Path(tmpdir) / "store.sqlite"
+            journal_path = Path(tmpdir) / "blocked-events.jsonl"
+
+            def grasp(*args: str, check: bool = False) -> subprocess.CompletedProcess:
+                return subprocess.run(
+                    [sys.executable, "-m", "grasp", "--json", "--store", str(store_path), *args],
+                    check=check,
+                    text=True,
+                    capture_output=True,
+                )
+
+            grasp("import", "--markdown", str(root), "--project", "wiki", check=True)
+            line_ids = [
+                line["line_id"]
+                for line in json.loads(grasp("--project", "wiki", "peek", "A", check=True).stdout)["lines"]
+            ]
+            # One SQLite event to revert, written without a journal before the journal path is blocked.
+            setup = json.loads(
+                grasp("--project", "wiki", "write-line", line_ids[1], "--text", "- two", "--output", str(root), "--no-journal", check=True).stdout
+            )
+            event_id = setup["event_id"]
+            journal_path.mkdir()
+            journal = ["--journal", str(journal_path)]
+            commands = {
+                "append-log": ["append-log", "--timestamp", "2026-06-28 10:20", "--op", "test", "--summary", "s", "--output", str(root), *journal],
+                "write-line": ["write-line", line_ids[1], "--text", "- changed", "--output", str(root), *journal],
+                "write-lines": ["write-lines", line_ids[0], line_ids[1], "--line", "# A", "--output", str(root), *journal],
+                "rename-page": ["rename-page", "A", "B", "--output", str(root), *journal],
+                "reconcile-markdown": ["reconcile-markdown", "--output", str(root), *journal],
+                "import-log-records": ["import-log-records", str(root), *journal],
+                "revert-event": ["revert-event", event_id, "--output", str(root), *journal],
+                "revert-event --include-dependents": ["revert-event", event_id, "--include-dependents", "--output", str(root), *journal],
+                "revert-events": ["revert-events", event_id, "--output", str(root), *journal],
+            }
+            results = {name: grasp("--project", "wiki", *args) for name, args in commands.items()}
+            connection = sqlite3.connect(store_path)
+            try:
+                event_types = [row[0] for row in connection.execute("SELECT event_type FROM events ORDER BY event_sequence")]
+            finally:
+                connection.close()
+            page_text = (root / "A.md").read_text(encoding="utf-8")
+
+        for name, completed in results.items():
+            with self.subTest(command=name):
+                self.assertEqual(completed.returncode, 2, completed.stderr)
+                diagnostic = json.loads(completed.stderr)["diagnostic"]
+                self.assertEqual(diagnostic["type"], "journal_append_preflight_failed")
+                self.assertEqual(diagnostic["reason"], "journal path is a directory")
+        self.assertEqual(event_types, [setup["event_type"]])
+        self.assertEqual(page_text, "# A\n- two\n")
+
+    def test_journal_preflight_refuses_unwritable_parent_without_relying_on_file_modes(self):
+        # The subprocess test above is skipped as root, because root ignores directory modes.
+        # This one fakes os.access so the parent-directory check is covered as root too.
+        from unittest.mock import patch
+
+        from grasp.cli import JournalAppendPreflightError, preflight_journal_appendable
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            locked_dir = Path(tmpdir) / "locked"
+            locked_dir.mkdir()
+            journal_path = locked_dir / "events.jsonl"
+            real_access = os.access
+
+            # The journal directly in the locked directory, and in subdirectories of it that
+            # do not exist yet: the check walks up to the nearest existing directory. Creating a
+            # file needs both write and search (x) permission on the directory.
+            journal_paths = [journal_path, locked_dir / "new" / "deeper" / "events.jsonl"]
+            raised = {}
+            for denied_name, denied in (("W_OK", os.W_OK), ("X_OK", os.X_OK)):
+
+                def fake_access(path, mode, *args, denied=denied, **kwargs):
+                    if Path(path) == locked_dir and mode & denied:
+                        return False
+                    return real_access(path, mode, *args, **kwargs)
+
+                with patch("grasp.cli.os.access", side_effect=fake_access):
+                    for path in journal_paths:
+                        with self.subTest(denied=denied_name, journal=str(path)):
+                            with self.assertRaises(JournalAppendPreflightError) as context:
+                                preflight_journal_appendable(path)
+                            raised[(denied_name, path)] = context.exception
+            for path in journal_paths:
+                preflight_journal_appendable(path)
+
+        self.assertEqual(len(raised), 4)
+        for (denied_name, path), error in raised.items():
+            with self.subTest(denied=denied_name, journal=str(path)):
+                self.assertEqual(error.diagnostic["reason"], f"journal parent directory is not writable: {locked_dir}")
+                self.assertFalse(error.diagnostic["store_mutated"])
 
     def test_write_command_refuses_unwritable_journal_file_before_mutation(self):
         with tempfile.TemporaryDirectory() as tmpdir:
