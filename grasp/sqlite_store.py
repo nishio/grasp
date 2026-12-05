@@ -9,6 +9,7 @@ from html import escape as escape_html
 import json
 from pathlib import Path
 import os
+import re
 import shutil
 import sqlite3
 import time
@@ -10323,10 +10324,10 @@ def format_export_ai_text(
         "== GUIDE FOR AI AGENTS ==\n",
     ]
     if page_exists:
-        parts.append(f"1. START with the first page (main topic: \"{query}\") - marked as type=\"mainpage\"\n")
+        parts.append(f"1. START with the first page (main topic: \"{neutralize_export_ai_markup(query)}\") - marked as type=\"mainpage\"\n")
     else:
         parts.append(
-            f"1. START with the first listed page - it links to the requested topic \"{query}\", whose page is not present in the local store\n"
+            f"1. START with the first listed page - it links to the requested topic \"{neutralize_export_ai_markup(query)}\", whose page is not present in the local store\n"
         )
     parts.extend(
         [
@@ -10355,11 +10356,60 @@ def format_export_ai_text(
             f'type="{escape_html(page_type, quote=True)}">\n'
         )
         lines: list[Line] = entry["lines"]
-        for line in lines:
-            parts.append(f"{line.text}\n")
+        if lines:
+            # The lines are neutralized together so that a tag split over two lines is seen whole.
+            parts.append(neutralize_export_ai_markup("\n".join(line.text for line in lines)) + "\n")
         parts.append("</Page>\n\n\n\n")
     parts.append("</PageList>\n")
     return "".join(parts)
+
+
+# export-ai text is read like HTML: its pages are <Page ...> blocks inside <PageList>.
+# Text that grasp copies into it (page lines, which include the title line, and the
+# requested title) must not change which Page/PageList tags a reader sees. So a "<"
+# in that text becomes "&lt;" when it
+#   - starts a Page/PageList tag, also for a loose reader: "<", any spaces or "/",
+#     then the name in any case (e.g. "</Page>", "< page", "<PAGELIST/>"), or
+#   - starts markup for an HTML parser ("<" followed by an ASCII letter, "/", "!" or
+#     "?"), unless it is a plain tag such as "<query>", "<b>", "</b>" or "<br/>": an
+#     ASCII name and bare words, closed by ">" or "/>" with no quotes, "=" or other
+#     whitespace, and not one of the names below. Anything else (attributes, comments,
+#     a tag left open at the end of a line) could carry the reader past grasp's own tags.
+# Other "<" (e.g. "a < b", "x <= 3", "<-") are kept.
+EXPORT_AI_PAGE_TAG_RE = re.compile(r"<[\s/]*(?i:page(?:list)?)(?![\w.:-])")
+EXPORT_AI_MARKUP_START_RE = re.compile(r"<[A-Za-z!/?]")
+EXPORT_AI_PLAIN_TAG_RE = re.compile(r"</?([A-Za-z][A-Za-z0-9_.:|-]*)(?: +[A-Za-z0-9_.:|-]+)* */?>")
+# Elements whose start tag makes an HTML reader take the following text as raw text
+# (the HTML standard's raw text, RCDATA and legacy plaintext elements).
+EXPORT_AI_UNSAFE_TAG_NAMES = frozenset(
+    {
+        "script",
+        "style",
+        "textarea",
+        "title",
+        "xmp",
+        "iframe",
+        "noembed",
+        "noframes",
+        "noscript",
+        "plaintext",
+    }
+)
+
+
+def neutralize_export_ai_markup(text: str) -> str:
+    """Keep copied text from adding, hiding or closing export-ai <Page> blocks."""
+
+    def replace(match: re.Match[str]) -> str:
+        at = match.start()
+        if EXPORT_AI_PAGE_TAG_RE.match(text, at):
+            return "&lt;"
+        plain = EXPORT_AI_PLAIN_TAG_RE.match(text, at)
+        if plain is not None:
+            return "&lt;" if plain.group(1).lower() in EXPORT_AI_UNSAFE_TAG_NAMES else "<"
+        return "&lt;" if EXPORT_AI_MARKUP_START_RE.match(text, at) else "<"
+
+    return re.sub("<", replace, text)
 
 
 def export_ai_total_line(
