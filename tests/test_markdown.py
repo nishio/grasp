@@ -527,6 +527,55 @@ class MarkdownImportTests(unittest.TestCase):
             finally:
                 store.close()
 
+    def test_import_markdown_folder_skips_symlinks_that_resolve_outside_the_folder(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            root = Path(tmpdir) / "wiki"
+            outside = Path(tmpdir) / "outside"
+            (root / "sub").mkdir(parents=True)
+            (outside / "shared").mkdir(parents=True)
+            (outside / "secret.txt").write_text("OUTSIDE-RELATIVE\n", encoding="utf-8")
+            (outside / "absolute.md").write_text("OUTSIDE-ABSOLUTE\n", encoding="utf-8")
+            (outside / "shared" / "Shared.md").write_text("OUTSIDE-DIRECTORY\n", encoding="utf-8")
+            # A sibling folder whose name starts with the folder name is still outside.
+            (Path(tmpdir) / "wiki-private").mkdir()
+            (Path(tmpdir) / "wiki-private" / "secret.md").write_text("OUTSIDE-SIBLING\n", encoding="utf-8")
+            (root / "A.md").write_text("# A\nlinks to [[Setup]]\n", encoding="utf-8")
+            (root / "sub" / "Real.md").write_text("# Real\ninside\n", encoding="utf-8")
+            try:
+                (root / "Setup.md").symlink_to(Path("..") / "outside" / "secret.txt")
+                (root / "Absolute.md").symlink_to((outside / "absolute.md").resolve())
+                (root / "Sibling.md").symlink_to(Path("..") / "wiki-private" / "secret.md")
+                # rglob does not enter a symlinked directory (checked on Python 3.12 and 3.14);
+                # kept so that a listing that does enter it is still filtered.
+                (root / "shared").symlink_to((outside / "shared").resolve(), target_is_directory=True)
+                (root / "Alias.md").symlink_to(Path("sub") / "Real.md")
+                # The folder itself may be reached through a symlink (e.g. ~/vault -> synced folder).
+                linked_root = Path(tmpdir) / "linked-wiki"
+                linked_root.symlink_to(root.resolve(), target_is_directory=True)
+            except (OSError, NotImplementedError) as error:
+                self.skipTest(f"symlink unavailable: {error}")
+            store_path = Path(tmpdir) / "store.sqlite"
+
+            stats = import_markdown_folder_to_sqlite(linked_root, store_path, project_name="wiki")
+
+            store = SQLiteStore(store_path, project="wiki")
+            try:
+                titles = {page["title"] for page in store.connection.execute("SELECT title FROM pages")}
+                hits = {
+                    term: store.search(term, limit=10)
+                    for term in ("OUTSIDE-RELATIVE", "OUTSIDE-ABSOLUTE", "OUTSIDE-DIRECTORY", "OUTSIDE-SIBLING")
+                }
+            finally:
+                store.close()
+
+        # A symlink to a file inside the folder (Alias.md) is still imported.
+        self.assertEqual(stats["pages"], 3)
+        self.assertEqual(titles, {"A", "Real"})
+        self.assertEqual(
+            hits,
+            {"OUTSIDE-RELATIVE": [], "OUTSIDE-ABSOLUTE": [], "OUTSIDE-DIRECTORY": [], "OUTSIDE-SIBLING": []},
+        )
+
     def test_navigation_and_log_artifacts_are_searchable_but_not_content_edges(self):
         with tempfile.TemporaryDirectory() as tmpdir:
             root = Path(tmpdir)

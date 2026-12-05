@@ -51,6 +51,7 @@ from .markdown import (
     markdown_graph_role_emits_edges,
     markdown_id_collisions,
     markdown_page_record_from_file,
+    markdown_source_is_inside_folder,
     markdown_page_id,
     markdown_projection_text,
     markdown_title,
@@ -2390,6 +2391,10 @@ def _preflight_markdown_projection_write_targets(output: Path, relative_paths: l
                 raise IsADirectoryError(str(target))
             if not target.is_file():
                 raise OSError(f"Markdown projection path is not a regular file: {target}")
+        # A symlinked file or parent directory inside the output folder must not
+        # send the write to a file outside of it.
+        if not markdown_source_is_inside_folder(output, target):
+            raise ValueError(f"Markdown projection path resolves outside the output folder (or into a hidden folder): {target}")
         parent = target.parent
         existing_parent = parent
         while not existing_parent.exists():
@@ -4278,6 +4283,14 @@ class SQLiteStore:
                 "page": page.to_summary(),
                 "source_path": source_path,
             }
+        if not markdown_source_is_inside_folder(folder_path, markdown_path):
+            return {
+                "refreshed": False,
+                "reason": "source_outside_folder",
+                "project": project,
+                "page": page.to_summary(),
+                "source_path": source_path,
+            }
         if markdown_path.stat().st_mtime_ns == _int_or_none(item.get("mtime_ns")):
             return {
                 "refreshed": False,
@@ -4478,6 +4491,9 @@ class SQLiteStore:
                 if not markdown_path.exists() or not markdown_path.is_file():
                     result["skipped"].append({"source_path": source_path, "reason": "source_missing"})
                     continue
+                if not markdown_source_is_inside_folder(folder_path, markdown_path):
+                    result["skipped"].append({"source_path": source_path, "reason": "source_outside_folder"})
+                    continue
                 page_id = str(item.get("page_id") or "")
                 page = self._page_by_id(page_id, project=project) if page_id else None
                 if page is None:
@@ -4567,6 +4583,9 @@ class SQLiteStore:
             markdown_path = folder_path / source_path
             if not markdown_path.exists() or not markdown_path.is_file():
                 result["skipped"].append({"source_path": source_path, "reason": "source_missing"})
+                continue
+            if not markdown_source_is_inside_folder(folder_path, markdown_path):
+                result["skipped"].append({"source_path": source_path, "reason": "source_outside_folder"})
                 continue
             result["scanned_files"] += 1
             text = markdown_path.read_text(encoding="utf-8")
