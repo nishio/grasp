@@ -52,7 +52,7 @@ _他に: read＝近傍同梱 / 行リンク / 未解決 link target / identity-w
 |---|---|
 | [cosense-json-export](entities/cosense-json-export.md) | v1 入力 = Cosense JSON export の**実物確認スキーマ**。import adapter の source of truth。lines に id 無し（grasp 採番）・link graph 未保存（text parse）・`[...]` overloaded・unresolved targets ~45700→ranking 必須 |
 | [grasp-cli-mvp](entities/grasp-cli-mvp.md) | 2026-06-23 時点の read-only CLI 実装。`python3 -m grasp` の verbs・data model・parser 補正・性能課題 |
-| [grasp-v1-implemented](entities/grasp-v1-implemented.md) | v1 リリース時点の実装済み facts。今後はこちらを current implementation の入口にする |
+| [grasp-v1-implemented](entities/grasp-v1-implemented.md) | CLI と保存形式の実装記録。Cosense 同期の旧版からの再開、改名の参照元、本文保存と削除の条件 |
 | [fts5-trigram-search](entities/fts5-trigram-search.md) | `grasp search` 高速化候補としての SQLite FTS5 trigram 検証。safe query の prefilter には有効だが、literal substring semantics には `LIKE` fallback / post-filter が必要 |
 | [cosense-cli](entities/cosense-cli.md) | `@helpfeel/cosense-cli` / `cosense` binary の local availability・grasp との使い分け・**実測比較（速度/機能差）**・post-MVP の freshness 経路 |
 | [scrapbubble](entities/scrapbubble.md) | takker99 の Scrapbox UserScript。リンク hover で遷移せず吹き出し表示、2-hop/逆リンク再帰潜行、whiteList で複数 project 透過、赤リンク blue 切替、cache-first・最大3 fetch・改名追従。**grasp の read 模型を消費者だけ替えて（人間 hover GUI vs AI CLI）実装した双子**。whole-store cross-project / 近傍同梱（軸1）/ incremental-sync cache reuse / identity-without-name を別経路で裏付け。followRename は name=identity 欠陥の downstream 証拠、whiteList は grasp が削ぐ Co-（他者 project）と残す非 Co-（自分 public+private）を束ねる |

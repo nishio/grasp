@@ -32,6 +32,7 @@ from .cosense import (
     is_internal_cosense_link,
     normalize_title,
     parse_cosense_hash_tag,
+    parse_cosense_cross_project_link_token,
     parse_cosense_cross_project_links,
     parse_cosense_links,
 )
@@ -1224,6 +1225,29 @@ def normalize_project_name(project_name: str) -> str:
 
 
 def _delete_project(connection: sqlite3.Connection, project: str) -> None:
+    # Names may contain ".recent_sync_pending." themselves. Check the complete
+    # plan key, including the hosted URL and run ID, before removing it.
+    prefix = f"project.{project}.recent_sync_pending."
+    keys = connection.execute("SELECT key FROM metadata WHERE instr(key, ?) = 1", (prefix,))
+    own_plans = []
+    for (key,) in keys:
+        plan = re.fullmatch(
+            r"project\.(.*)\.recent_sync_pending\.https?://[^#]+/(?:#legacy#missing-page-ids|(?:#rename-sources)?#[0-9a-f]{32})",
+            key, re.DOTALL,
+        )
+        if plan and plan[1] == project:
+            own_plans.append((key,))
+    connection.executemany("DELETE FROM metadata WHERE key = ?", own_plans)
+    if own_plans:
+        summary = dict(connection.execute("SELECT key, value FROM metadata WHERE key IN "
+                                          "('last_sync_project', 'last_sync_complete', 'last_sync_mode')"))
+        url = summary.get("last_sync_project", "").rstrip("/") + "/"
+        if summary.get("last_sync_complete") == "false" and summary.get("last_sync_mode") == "recent":
+            if any(key.startswith(prefix + url + "#") for (key,) in own_plans):
+                # The new snapshot has no outstanding IDs. Keep that explicit
+                # until the next sync so the global summary can still serve
+                # other namespaces and cannot be mistaken for a legacy failure here.
+                _write_metadata(connection, {f"{prefix}{url}#{uuid4().hex}": "[]"})
     connection.execute("DELETE FROM unresolved_target_examples WHERE project = ?", (project,))
     connection.execute("DELETE FROM unresolved_targets WHERE project = ?", (project,))
     connection.execute("DELETE FROM edges WHERE project = ?", (project,))
@@ -2379,8 +2403,8 @@ def _markdown_manifest_identity(manifest: dict[str, Any]) -> dict[str, Any]:
 def _changed_markdown_paths(old_manifest: dict[str, Any] | None, new_manifest: dict[str, Any]) -> list[str]:
     if old_manifest is None:
         return sorted((new_manifest.get("files") or {}).keys())
-    old_files = old_manifest.get("files") if isinstance(old_manifest.get("files"), dict) else {}
-    new_files = new_manifest.get("files") if isinstance(new_manifest.get("files"), dict) else {}
+    old_files = old_manifest["files"] if isinstance(old_manifest.get("files"), dict) else {}
+    new_files = new_manifest["files"] if isinstance(new_manifest.get("files"), dict) else {}
     changed = []
     for relative_path, item in new_files.items():
         old_item = old_files.get(relative_path)
@@ -2709,6 +2733,12 @@ def refresh_store_cross_project_derivatives(store_path: str | Path) -> None:
                 _refresh_project_counts_sql(connection, row[0])
     finally:
         connection.close()
+
+
+class NewerLocalPageError(ValueError):
+    def __init__(self, title: str) -> None:
+        self.title = title
+        super().__init__(f"The saved version of {title!r} is newer than the hosted response.")
 
 
 class SQLiteStore:
@@ -3130,7 +3160,7 @@ class SQLiteStore:
         scope = "project" if self.project else "all-projects"
         edge_stats = self._spread_edge_stats(projects, handle_norm)
         unresolved = self._spread_unresolved_targets(projects, handle_norm)
-        items = []
+        items: list[dict[str, Any]] = []
         for project in projects:
             candidates = self.page_handle_candidates(handle_norm, project=project)
             stats = edge_stats.get(project, _empty_spread_edge_stats())
@@ -3619,17 +3649,22 @@ class SQLiteStore:
         return self.schema_version() == SCHEMA_VERSION
 
     def cosense_sync_verified_through(self, project: str | None = None) -> int | None:
-        """The hosted `updated` time below which recent sync may stop scanning.
+        """The hosted `updated` time at or below which recent sync may stop scanning.
 
-        Every hosted page whose `updated` is below this point was compared with the
+        Every hosted page whose `updated` is at or below this point was compared with the
         local mirror by an import or a finished sync. None when no import or finished
         sync has recorded it (stores from before it was recorded).
         """
         project = self._require_project(project)
         return _int_or_none(self.metadata().get(cosense_sync_verified_through_key(project)))
 
-    def set_metadata(self, values: dict[str, str]) -> None:
+    def set_metadata(self, values: dict[str, str], *, remove_if_unchanged: dict[str, str] | None = None) -> None:
         with self.connection:
+            if remove_if_unchanged:
+                self.connection.executemany(
+                    "DELETE FROM metadata WHERE key = ? AND value = ?",
+                    remove_if_unchanged.items(),
+                )
             self.connection.executemany(
                 """
                 INSERT INTO metadata (key, value) VALUES (?, ?)
@@ -3712,6 +3747,17 @@ class SQLiteStore:
             """,
             (project, norm_title),
         ).fetchone()
+        return self._cosense_page_dict_from_row(project, row)
+
+    def cosense_page_dict_by_id(self, project: str, page_id: str) -> dict[str, Any] | None:
+        project = normalize_project_name(project)
+        row = self.connection.execute(
+            "SELECT * FROM pages WHERE project = ? AND id = ?",
+            (project, page_id),
+        ).fetchone()
+        return self._cosense_page_dict_from_row(project, row)
+
+    def _cosense_page_dict_from_row(self, project: str, row: sqlite3.Row | None) -> dict[str, Any] | None:
         if row is None:
             return None
 
@@ -3770,6 +3816,41 @@ class SQLiteStore:
             for row in rows
         }
 
+    def cosense_rename_source_ids(
+        self, project: str, page_id: str, old_title: str, new_title: str, *, hosted_project: str,
+    ) -> set[str]:
+        rows = self.connection.execute(
+            """
+            WITH target_handles AS (
+              SELECT DISTINCT h.handle_norm, NOT EXISTS (
+                SELECT 1 FROM page_handles other
+                WHERE other.project = h.project AND other.handle_norm = h.handle_norm
+                  AND other.page_id != h.page_id
+              ) AS unique_page
+              FROM page_handles h
+              WHERE h.project = :project AND h.page_id = :page_id
+            )
+            SELECT DISTINCT e.source_page_id, e.target_handle, h.unique_page
+            FROM target_handles h
+            JOIN edges e ON e.target_handle_norm = h.handle_norm
+            WHERE e.project = :project AND e.target_project IN (:project, :hosted_project)
+              AND e.connection_strength = 'strong' AND e.link_kind != 'cross-project-root'
+            """,
+            {"project": project, "page_id": page_id, "hosted_project": hosted_project},
+        )
+        sources = set()
+        for row in rows:
+            # target_handle retains the spelling in the source, even when
+            # target_title was canonicalized or the source was already synced.
+            handle = row["target_handle"]
+            link = parse_cosense_cross_project_link_token(handle)
+            if link and link.project != hosted_project:
+                continue
+            spelling = link.title if link else handle
+            if spelling != new_title and (row["unique_page"] or spelling == old_title):
+                sources.add(row["source_page_id"])
+        return sources
+
     def page_updated(self, page_id: str) -> int | None:
         project = self._require_project()
         row = self.connection.execute(
@@ -3784,9 +3865,9 @@ class SQLiteStore:
         if not pages:
             return
         project = self._require_project()
-        with self.connection:
+        with self.write_transaction():
             for page in pages:
-                self._upsert_cosense_page(page, project, refresh_resolutions=False)
+                self._upsert_cosense_page(page, project, refresh_resolutions=False, keep_newer=True)
             refresh_edge_resolutions(self.connection, project)
             rebuild_unresolved_targets(self.connection, project)
             self._refresh_project_counts(project)
@@ -4191,7 +4272,7 @@ class SQLiteStore:
             if current_source_path != source_path:
                 raise ValueError("Markdown hydrate aborted: source path changed")
             if str(current_item.get("hash") or ""):
-                current_files = current_manifest.get("files") if isinstance(current_manifest.get("files"), dict) else {}
+                current_files = current_manifest["files"] if isinstance(current_manifest.get("files"), dict) else {}
                 return {
                     "hydrated": False,
                     "reason": "already_hydrated",
@@ -4218,7 +4299,7 @@ class SQLiteStore:
                 mtime_ns=record.mtime_ns,
             )
             updated_manifest = self._markdown_manifest_for_project(project)
-            updated_files = updated_manifest.get("files") if isinstance(updated_manifest.get("files"), dict) else {}
+            updated_files = updated_manifest["files"] if isinstance(updated_manifest.get("files"), dict) else {}
             graph_status = markdown_graph_status_for_manifest_files(
                 updated_files,
                 incomplete_mode="partial",
@@ -5005,7 +5086,7 @@ class SQLiteStore:
         if self._page_by_id(page_id) is not None:
             raise ValueError(f"page id already exists: {page_id}")
 
-        aliases = []
+        aliases: list[str] = []
         for alias in [file_title, *metadata.aliases]:
             alias = str(alias).strip()
             if not alias or normalize_title(alias) == norm_title:
@@ -5196,6 +5277,8 @@ class SQLiteStore:
             updated=now,
         )
         page = self._page_by_id(page_id)
+        if page is None:
+            raise ValueError(f"updated Markdown page is missing: {page_id}")
         current_lines = self._markdown_line_payloads(project, page_id)
         return {
             "project": project,
@@ -6983,7 +7066,7 @@ class SQLiteStore:
             "target": None if target_node is not None else self.recovery_hints(target_title, limit=3),
             "path": None,
         }
-        result = {
+        result: dict[str, Any] = {
             "query": {"source": source_title, "target": target_title},
             "source": source_node,
             "target": target_node,
@@ -9478,14 +9561,20 @@ class SQLiteStore:
         project: str,
         *,
         refresh_resolutions: bool = True,
+        keep_newer: bool = False,
     ) -> None:
         page_id = str(page["id"])
         title = str(page["title"])
         lines = page.get("lines") or []
         previous_page = self.connection.execute(
-            "SELECT title FROM pages WHERE project = ? AND id = ?",
+            "SELECT title, updated FROM pages WHERE project = ? AND id = ?",
             (project, page_id),
         ).fetchone()
+        if keep_newer and previous_page is not None and timestamp_definitely_newer(
+            previous_page["updated"], parse_cosense_time(page.get("updated")),
+            reference_precision_seconds=cosense_time_precision_seconds(page.get("updated")),
+        ):
+            raise NewerLocalPageError(title)
         alias_rows = self.connection.execute(
             """
             SELECT handle
@@ -9549,7 +9638,7 @@ class SQLiteStore:
         _insert_page_handles(self.connection, handle_rows)
 
         line_rows = []
-        edge_rows = []
+        edge_rows: list[tuple[str, ...]] = []
         for line_index, line in enumerate(lines):
             line_id = f"{page_id}:{line_index}"
             text = str(line.get("text", ""))
@@ -9763,8 +9852,9 @@ class _SearchBooleanParser:
 
     def parse(self) -> SearchExpression:
         expression = self._parse_or()
-        if self._peek() is not None:
-            raise ValueError(f"unexpected token in boolean search query: {self._peek().value}")
+        token = self._peek()
+        if token is not None:
+            raise ValueError(f"unexpected token in boolean search query: {token.value}")
         return expression
 
     def _parse_or(self) -> SearchExpression:
@@ -9912,8 +10002,8 @@ def _line_internal_link_spans(text: str, edge_norms: set[str]) -> list[tuple[int
             if close == -1:
                 break
             if not _is_inside_inline_code(text, start):
-                target = markdown_wikilink_target(text[start + 2 : close])
-                if target and normalize_title(target) in edge_norms:
+                wiki_target = markdown_wikilink_target(text[start + 2 : close])
+                if wiki_target and normalize_title(wiki_target) in edge_norms:
                     spans.append((start, close + 2))
             index = close + 2
             continue
@@ -10331,7 +10421,7 @@ def loose_recovery_key(value: str) -> str:
     return value.replace("\u30fc", "")
 
 
-def _int_or_none(value: str | None) -> int | None:
+def _int_or_none(value: str | int | None) -> int | None:
     if value is None:
         return None
     try:
@@ -10496,6 +10586,31 @@ def _limit_reached(items: list[Any], limit: int | None) -> bool:
     return limit is not None and limit >= 0 and len(items) >= limit
 
 
+def cosense_time_precision_seconds(value: Any) -> int:
+    """Return the uncertainty interval represented by a Cosense timestamp."""
+    if isinstance(value, (int, float)):
+        return 1
+    if not isinstance(value, str):
+        return 1
+    iso_part = value.split(" ", 1)[0]
+    if "T" not in iso_part:
+        return 86_400
+    time_part = iso_part.split("T", 1)[1]
+    time_without_zone = re.split(r"Z|[+-]\d{2}:?\d{2}$", time_part, maxsplit=1)[0]
+    return 1 if time_without_zone.count(":") >= 2 else 60
+
+
+def timestamp_definitely_newer(
+    candidate: int | None,
+    reference: int | None,
+    *,
+    reference_precision_seconds: int,
+) -> bool:
+    if candidate is None or reference is None:
+        return False
+    return candidate >= reference + max(reference_precision_seconds, 1)
+
+
 def parse_cosense_time(value: Any) -> int | None:
     if value is None:
         return None
@@ -10582,7 +10697,7 @@ def _spread_project_rank_key(item: dict[str, Any]) -> tuple[Any, ...]:
 
 
 def _spread_totals(items: list[dict[str, Any]]) -> dict[str, Any]:
-    resolution_counts = Counter()
+    resolution_counts: Counter[str] = Counter()
     incoming_link_count = 0
     incoming_source_page_count = 0
     page_candidate_count = 0

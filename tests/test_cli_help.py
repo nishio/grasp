@@ -7,6 +7,7 @@ import tempfile
 import time
 import unicodedata
 import unittest
+from contextlib import closing
 from pathlib import Path
 
 from grasp.cli import detect_concurrent_page_update_overwrites, escape_terminal_controls, json_text
@@ -10191,7 +10192,7 @@ class CliHelpTests(unittest.TestCase):
             revert_plan_b = run_json("revert-plan", write_b_result["event_id"], "--scope", "session")
             export_result = run_json("export-markdown", "--output", str(root), "--regenerate-log")
             status = run_json("write-status", "--output", str(root), "--no-journal", "--strict")
-            with sqlite3.connect(store_path) as connection:
+            with closing(sqlite3.connect(store_path)) as connection:
                 event_rows = connection.execute(
                     """
                     SELECT event_type, actor, session_id
@@ -10344,7 +10345,7 @@ class CliHelpTests(unittest.TestCase):
             revert_plan_b = run_json("revert-plan", log_b_result["event_id"], "--scope", "session")
             export_result = run_json("export-markdown", "--output", str(root), "--regenerate-log")
             status = run_json("write-status", "--output", str(root), "--no-journal", "--strict")
-            with sqlite3.connect(store_path) as connection:
+            with closing(sqlite3.connect(store_path)) as connection:
                 event_rows = connection.execute(
                     """
                     SELECT event_type, actor, session_id
@@ -11095,7 +11096,7 @@ class CliHelpTests(unittest.TestCase):
             successes = [(stdout, stderr) for returncode, stdout, stderr in completed if returncode == 0]
             failures = [(returncode, stderr) for returncode, stdout, stderr in completed if returncode != 0]
             claims_a = run_json("claims", "A", "--include-expired")
-            with sqlite3.connect(store_path) as connection:
+            with closing(sqlite3.connect(store_path)) as connection:
                 claim_event_count = connection.execute(
                     "SELECT COUNT(*) FROM events WHERE event_type = 'page_claim'"
                 ).fetchone()[0]
@@ -11605,7 +11606,7 @@ class CliHelpTests(unittest.TestCase):
             successes = [(stdout, stderr) for returncode, stdout, stderr in completed if returncode == 0]
             failures = [(returncode, stderr) for returncode, stdout, stderr in completed if returncode != 0]
             claims_a = run_json("claims", "A", "--include-expired")
-            with sqlite3.connect(store_path) as connection:
+            with closing(sqlite3.connect(store_path)) as connection:
                 release_event_count = connection.execute(
                     "SELECT COUNT(*) FROM events WHERE event_type = 'page_claim_release'"
                 ).fetchone()[0]
@@ -11659,7 +11660,7 @@ class CliHelpTests(unittest.TestCase):
                 actor="agent-a",
                 session_id="session-a",
             )
-            with sqlite3.connect(store_path) as connection:
+            with closing(sqlite3.connect(store_path)) as connection, connection:
                 payload_text = connection.execute(
                     "SELECT payload_json FROM events WHERE event_id = ?",
                     (claim_a["claim"]["claim_event_id"],),
@@ -13290,7 +13291,7 @@ print(
             export_result = run_json("export-markdown", "--output", str(root))
             status = run_json("write-status", "--output", str(root), "--no-journal", "--strict")
             read_a = run_json("read", "A")
-            with sqlite3.connect(store_path) as connection:
+            with closing(sqlite3.connect(store_path)) as connection:
                 page_update_count = connection.execute(
                     "SELECT COUNT(*) FROM events WHERE event_type = 'page_update'"
                 ).fetchone()[0]
