@@ -2,6 +2,7 @@ import io
 from copy import deepcopy
 import json
 import subprocess
+import sys
 import tempfile
 import unittest
 from pathlib import Path
@@ -21,7 +22,9 @@ from grasp.cosense_cli import (
     sync_change_reasons,
     sync_from_cosense,
 )
-from grasp.sqlite_store import SQLiteStore, ensure_store_schema, import_export_to_sqlite, parse_cosense_time
+from grasp.sqlite_store import (
+    SQLiteStore, ensure_store_schema, import_export_to_sqlite, import_markdown_folder_to_sqlite, parse_cosense_time,
+)
 
 
 class FakeClient:
@@ -1543,6 +1546,68 @@ class CosenseCliSyncTests(unittest.TestCase):
                 self.assertEqual(store.resolve_page("A").title, "A")
                 self.assertEqual(store.resolve_page("B").title, "B")
                 self.assertEqual(store.project_sync_tombstones(), {})
+            finally:
+                store.close()
+
+    def test_sync_rejects_wrong_hosted_project_before_read_or_reconciliation(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            store_path = Path(tmpdir) / "store.sqlite"
+            ensure_store_schema(store_path)
+            store = SQLiteStore(store_path, project="local-alias")
+            try:
+                source = "https://scrapbox.io/example-one/"
+                store.replace_project_with_cosense_pages(
+                    "local-alias", [{"id": "original", "title": "Original", "lines": [{"text": "Existing"}]}],
+                    source_export=f"cosense:{source}",
+                    acquisition_metadata={"project_url": source, "coverage": "full-list"},
+                )
+                before = store.cosense_project_page_manifest()
+                client = mock.Mock()
+                for options in ({}, {"full_reconcile": True}, {"full_reconcile": True, "dry_run": True}):
+                    result = sync_from_cosense(store, "https://scrapbox.io/example-two/", client=client, **options)
+                    self.assertFalse(result["sync_allowed"])
+                    self.assertFalse(result["complete"])
+                    self.assertEqual(result["diagnostic"]["type"], "project_url_mismatch")
+                    self.assertEqual(result["updated"], 0)
+                    self.assertEqual(result["deleted"], 0)
+                client.list_pages.assert_not_called()
+                client.read_page.assert_not_called()
+                self.assertEqual(store.cosense_project_page_manifest(), before)
+                self.assertEqual(store.project_sync_tombstones(), {})
+                self.assertNotIn("last_sync_project", store.metadata())
+
+                client.list_pages.return_value = {"pages": []}
+                matching = sync_from_cosense(store, source.rstrip("/"), client=client, dry_run=True)
+                self.assertTrue(matching["sync_allowed"])
+                client.list_pages.assert_called_once()
+
+                command = subprocess.run(
+                    [sys.executable, "-m", "grasp", "--store", str(store_path), "--project", "local-alias",
+                     "--json", "sync", "https://scrapbox.io/example-two/", "--full-reconcile",
+                     "--cosense-command", "/missing-cosense"],
+                    capture_output=True, text=True,
+                )
+                self.assertEqual(command.returncode, 1, command.stderr)
+                self.assertEqual(json.loads(command.stdout)["diagnostic"]["type"], "project_url_mismatch")
+            finally:
+                store.close()
+
+    def test_sync_does_not_treat_markdown_project_as_a_hosted_mirror(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            root = Path(tmpdir)
+            wiki = root / "notes"
+            wiki.mkdir()
+            (wiki / "page.md").write_text("# Note", encoding="utf-8")
+            path = root / "store.sqlite"
+            import_markdown_folder_to_sqlite(wiki, path, project_name="notes")
+            store = SQLiteStore(path, project="notes")
+            try:
+                client = mock.Mock()
+                result = sync_from_cosense(store, "https://scrapbox.io/notes/", client=client, full_reconcile=True)
+                self.assertEqual(result["diagnostic"]["type"], "not_cosense_mirror")
+                self.assertFalse(result["complete"])
+                client.list_pages.assert_not_called()
+                self.assertIsNotNone(store.resolve_page("Note"))
             finally:
                 store.close()
 

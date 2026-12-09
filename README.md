@@ -121,6 +121,31 @@ grasp --project my-wiki backlinks "Some Concept"
 The default store is `~/.grasp/grasp.sqlite`. A single store can hold multiple
 project namespaces; choose one with `--project`.
 
+### Review recent Cosense edits
+
+```bash
+grasp stream --since 2026-01-01T00:00:00Z \
+  --project sample-notes --project sample-lab --json
+```
+
+The window includes `--since` and ends before `--until` (now by default).
+Pages are ranked by their latest matching edit. If a page has more matching
+lines than `--lines-per-page`, the newest lines are selected and then shown in
+page order. Use `--limit` to bound pages. A command-local `--project` can be
+repeated and takes precedence over global `--project` and `GRASP_PROJECT`.
+With neither selector, the command reads all local Cosense projects.
+
+The command reads the locally stored versions of lines and does not run sync
+or record a reading checkpoint. A line timestamp orders that local view,
+which may include local edits. It includes distinct local and source line IDs
+when available. Stores with schema 13 can be read without rebuilding and have
+no external line IDs. Project names are local aliases. Each project reports its
+local import time and the source evidence available in the store. An export can
+have an export timestamp. A hosted acquisition can record its acquisition time
+and whether the initial page collection was partial or full-list. Neither time
+verifies the current remote coverage. SQLite may maintain its usual WAL sidecar
+files while opening the read-only store.
+
 ## Use It Through an Agent
 
 Humans can run the CLI directly, but the intended use is to give the CLI to an

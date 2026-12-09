@@ -973,9 +973,18 @@ def project_url_mismatch_diagnostic(expected_url: str, actual_url: str) -> dict[
 
 
 def sync_boundary_diagnostic(store: SQLiteStore, project_url: str) -> dict[str, Any] | None:
+    project = store.project_metadata()
+    source_type = store.metadata().get(f"project.{project['name']}.source_type") if project else None
+    if source_type not in {None, "cosense"}:
+        return {
+            "type": "not_cosense_mirror",
+            "severity": "warning",
+            "message": "sync only updates Cosense-backed project namespaces",
+            "source_type": source_type,
+        }
     acquisition = store.project_acquisition_metadata()
     if acquisition is None or acquisition.get("coverage") == "full-list":
-        expected_url = recorded_project_url(store.project_metadata(), acquisition)
+        expected_url = recorded_project_url(project, acquisition)
         return project_url_mismatch_diagnostic(expected_url, project_url)
     return {
         "type": "partial_acquisition_not_syncable",

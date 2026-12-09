@@ -42,6 +42,7 @@ from .sqlite_store import (
     insert_store_event,
     recover_store_from_import_cache,
 )
+from .stream import read_stream, stream_limit, stream_timestamp
 
 
 LOG_ENTRY_HEADING_RE = re.compile(r"^## \[(?P<timestamp>[^\]]+)\]\s+(?P<op>[^|]+?)\s*\|\s*(?P<summary>.*)$")
@@ -484,6 +485,35 @@ def build_parser() -> argparse.ArgumentParser:
     )
     history_parser.add_argument("query", help="Page/topic string to search for in log records.")
     add_log_record_query_arguments(history_parser, include_positional_query=True)
+
+    stream_parser = add_command_parser(
+        subparsers,
+        "stream",
+        help="Read recently updated Cosense lines from the local store.",
+        description="List pages by latest matching line update and show retained lines in page order.",
+        returns="store_schema_version, since_inclusive, until_exclusive, seen_through, opened_at, projects[], more_pages, pages[]",
+        examples=[
+            "grasp --project sample-notes stream --since 2026-01-01T00:00:00Z",
+            "grasp stream --project sample-notes --project sample-lab --since 2026-01-01T00:00:00Z --json",
+        ],
+        notes=[
+            "Command-local --project options override the global --project or GRASP_PROJECT.",
+            "Without a project selector, include all local Cosense projects.",
+            "Projects are local namespaces. Stable local line IDs and external source line IDs are distinct.",
+            "Times in JSON are Unix seconds. Export time and hosted acquisition coverage describe their source snapshot.",
+            "Neither a local import time nor an acquisition record establishes the current remote coverage.",
+            "Stores from schema 13 have no external source line IDs. Stream reads those stores without rebuilding them.",
+            "Reads current materialized rows only. No history, remote sync, or schema recovery.",
+        ],
+    )
+    stream_parser.add_argument("--project", action="append", dest="stream_projects", metavar="NAME",
+                               help="Local Cosense namespace. Repeat to read multiple projects.")
+    stream_parser.add_argument("--since", required=True, type=stream_timestamp, help="Inclusive ISO 8601 time with offset.")
+    stream_parser.add_argument("--until", type=stream_timestamp, help="Exclusive ISO 8601 time with offset. Defaults to now.")
+    stream_parser.add_argument("--seen-through", type=stream_timestamp, help="Optional inclusive reading checkpoint.")
+    stream_parser.add_argument("--opened-at", type=stream_timestamp, help="Optional view-open time for line markers.")
+    stream_parser.add_argument("--limit", type=stream_limit, default=10, help="Maximum pages.")
+    stream_parser.add_argument("--lines-per-page", type=stream_limit, default=12, help="Maximum matching lines per page.")
 
     activity_parser = add_command_parser(
         subparsers,
@@ -1714,6 +1744,7 @@ def build_parser() -> argparse.ArgumentParser:
             "Requires @helpfeel/cosense-cli's `cosense` binary in PATH and a working login.",
             "Global --store selects the local store to update.",
             "sync is for full hosted mirrors. Partial acquisition namespaces should be refreshed by rerunning acquire with the same criteria.",
+            "A recorded hosted source must match the requested project URL. A refused sync exits with status 1.",
             "Hosted lines[].id is stored separately as lines.external_line_id and is never mixed into local lines.line_id.",
             "Sync checks list-page descriptions for rewritten text. When a page is renamed, it also checks local links for sources outside the preview or recent scan.",
             "For an allowed sync, complete=true means the selected scan and its planned work finished. "
@@ -8052,6 +8083,19 @@ def main(argv: list[str] | None = None) -> int:
             return 0
         parser.error_lines(store_missing_error(args.store))
 
+    if args.command == "stream":
+        global_project = (args.project or "").strip()
+        projects = args.stream_projects or ([global_project] if global_project else [])
+        try:
+            result = read_stream(
+                args.store, projects, since=args.since, until=args.until, limit=args.limit,
+                lines_per_page=args.lines_per_page, seen_through=args.seen_through, opened_at=args.opened_at,
+            )
+        except ValueError as error:
+            parser.error(str(error))
+        emit_result(args, result)
+        return 0
+
     idle_hydration_requested = command_idle_hydration_requested(args)
     store_for_write = (
         args.command in STORE_WRITE_COMMANDS
@@ -9391,6 +9435,8 @@ def format_result(command: str, result: Any, aliases: LineIdAliases | None = Non
         return format_import_log_records(result)
     if command in {"log-records", "history"}:
         return format_log_records(result)
+    if command == "stream":
+        return with_alias_legend(format_stream(result, aliases), aliases)
     if command == "activity":
         return format_activity(result)
     if command == "claim-page":
@@ -9668,6 +9714,38 @@ def format_log_records(result: dict[str, Any]) -> str:
             omitted = len(body_lines) - body_line_limit
             if omitted > 0:
                 parts.append(f"    ... {omitted} more lines\n")
+    return "".join(parts)
+
+
+def format_stream(result: dict[str, Any], aliases: LineIdAliases) -> str:
+    parts = [
+        "# Stream\n",
+        f"window: [{result['since_inclusive']}, {result['until_exclusive']}) Unix seconds\n",
+        f"pages: {len(result['pages'])}\n",
+    ]
+    if not result["projects"]:
+        parts.append("No Cosense projects are imported in this store.\n")
+    else:
+        parts.append("Source records (Unix seconds; current remote coverage is unverified):\n")
+        for project in result["projects"]:
+            source = project["source"]
+            detail = [f"local import {project['local_imported_at']}"]
+            if source["kind"] == "export":
+                detail.append(f"exported {source['exported_at'] if source['exported_at'] is not None else 'unknown'}")
+            elif source["kind"] == "hosted":
+                acquisition = source["acquisition"]
+                detail.append(
+                    f"acquisition {acquisition['acquired_at']} ({acquisition['coverage']})"
+                    if acquisition else "acquisition coverage unknown"
+                )
+            parts.append(f"- {project['name']} ({source['kind']}; {', '.join(detail)})\n")
+    for page in result["pages"]:
+        parts.append(f"\n- {page['project']} / {page['title']} ({len(page['lines'])}/{page['matching_lines']} matching lines)\n")
+        for line in page["lines"]:
+            line_id = aliases.format_line_id(line["local_line_id"])
+            parts.append(f"  - [{line['updated']}] {line_id} {line['text']}\n")
+    if result["more_pages"]:
+        parts.append("\nMore pages match. Use --limit to include them.\n")
     return "".join(parts)
 
 
