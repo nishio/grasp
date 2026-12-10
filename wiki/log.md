@@ -2176,3 +2176,11 @@ Implemented [[gyazo-local-media]]: scan references, reuse local files, bounded f
 - 11-30 に Codex が複製で作った修正（`fixes` の `8959517`、上の 2 項）を、#122 の入った main に当てた。衝突は `grasp/cosense_cli.py`・`grasp/sqlite_store.py`・`docs/cosense.md`・この log。#122 の「前回確かめた時点まで降りる」通常同期を Codex の版の上に入れ直した
 - 変えた契約: `--limit` に先に達した通常同期は `complete=false`（`recent_sync_limit_reached` を warning に）。Codex の版の「`--limit` を増やしても古い更新に届く保証はない」を消した。盲検の反例のうち limit の再実行と中断した全件照合の後の 2 本の skip を外した。削除・全件照合の時点の一致・同じ時刻と長さの編集の 3 本は skip のまま（nishio の判断、2026-12-05）
 - direct Markdown patch fallback: この checkout に `.grasp/file-back.sqlite` が無いので Markdown を直接直した。merge する側は primary の store で `reconcile-markdown --dry-run` → reconcile を行うこと
+## [2026-12-11 02:27] lint | 12-04 以降の lint。機械 lint は前回と同じ（孤立 3 のみ）、12-05 の修正 3 本と 12-09 の `stream`（#124）が wiki に file back されていないことを記録
+- 機械 lint: 54 page、重複 0、真の壊れた wikilink 0、index 未登録 0、frontmatter 不備 0、release ledger / current facts version drift 0。孤立 3 件（[[ai-agent-implementation-experiment]]・[[human-harness-and-grasp]]・[[security-triage-disagreement-graph]]）は 12-04 と同じく判断保留で残置。
+- 意味的: 12-04 以降の wiki 変更は 12-05 20:18 の file-back（#122 と f-grasp-sync）だけで、食い違いは見つからなかった。
+- file back の抜け（本文は直さず記録）: 次の 2 群はコードと README には入ったが、wiki（[[grasp-v1-implemented]]・[[history]]・この log）に記述が無い。
+  - 12-05 の PR #119〜#121: `d7a1767`（取り込んだテキストが CLI の出力行や端末の制御を偽れないようにする）、`348728f`（export-ai に写したテキストが `<Page>` の区切りを変えないようにする）、`007d1a5`（Markdown の読み書き・削除をフォルダの中に留める）、`366db52`（path と journal の preflight の回帰テスト）
+  - 12-09 の PR #124: `grasp stream`（読むだけの Cosense の行の流れ。`--since`／`--until`／`--seen-through`／`--opened-at`、複数 `--project`）、`2cd8c4a`（stream の元の写しと今の範囲を区別）、`8d68d19`（記録と違う hosted project への sync を断る）、`b16d11d`（空の global project を未設定として扱う）。[[grasp-v1-implemented]] のコマンド表に `stream` の行が無い
+- direct Markdown patch fallback: この checkout は galleria の wiki 森の同期用の写しで `.grasp/file-back.sqlite` が無いので、log を直接足した。merge する側は primary の store で `reconcile-markdown --dry-run` → reconcile を行うこと。
+- 共有 main に直接 push しない規約に従い、branch `docs/lint-2026-12-11` に置いた（main への取り込みは人間が決める）。
