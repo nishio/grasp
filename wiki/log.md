@@ -2176,3 +2176,10 @@ Implemented [[gyazo-local-media]]: scan references, reuse local files, bounded f
 - 11-30 に Codex が複製で作った修正（`fixes` の `8959517`、上の 2 項）を、#122 の入った main に当てた。衝突は `grasp/cosense_cli.py`・`grasp/sqlite_store.py`・`docs/cosense.md`・この log。#122 の「前回確かめた時点まで降りる」通常同期を Codex の版の上に入れ直した
 - 変えた契約: `--limit` に先に達した通常同期は `complete=false`（`recent_sync_limit_reached` を warning に）。Codex の版の「`--limit` を増やしても古い更新に届く保証はない」を消した。盲検の反例のうち limit の再実行と中断した全件照合の後の 2 本の skip を外した。削除・全件照合の時点の一致・同じ時刻と長さの編集の 3 本は skip のまま（nishio の判断、2026-12-05）
 - direct Markdown patch fallback: この checkout に `.grasp/file-back.sqlite` が無いので Markdown を直接直した。merge する側は primary の store で `reconcile-markdown --dry-run` → reconcile を行うこと
+
+## [2026-12-24 06:19] lint | 前回の点検の後に変わった頁を読み、5 件を直した
+
+- 内訳: 古くなった記述 5
+- 触った頁: cosense-fetch-rate-limit、incremental-sync、grasp-v1-implemented、grasp-backlog
+- 12-24 の夜に Claude が読み、別の担当が 1 件ずつ根拠の頁を開いて確かめた分だけを当てた（西尾の go の後）
+- direct Markdown patch fallback: この checkout に `.grasp/file-back.sqlite` が無いので Markdown を直接直した。primary の store で `reconcile-markdown --dry-run` → reconcile を行うこと
