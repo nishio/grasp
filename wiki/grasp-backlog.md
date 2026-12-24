@@ -336,3 +336,17 @@ Open Questions:
 ## Updates: 2026-09-18 Page cards and image analysis
 
 [[page-cards-and-image-analysis]] implements paginated cards, project-qualified connections and VT snapshots. Separate-store federation, live dataset refresh and diagram similarity ranking remain future work.
+
+## Updates: 2026-11-11 Monika との比較
+
+[[monika]]（川端薫、`KijitoraFinch/Monika` v0.1.0）の実装を読み、grasp の未決に効く所を整理した。実装方針の決定ではなく、次に判断する時の参照実装として置く。
+
+- **stable line identity の外側**: grasp が所有しない対象（コード・外部文書）は ID を mint できない。Monika は意味のセレクタ＋Capture の `content` 比較で同定し、変わった Link ごとに見直す。grasp wiki の current facts → 実装関数への Capture 付きリンクで陳腐化を検出する dogfood 候補。
+- **typed / directional link**: contains / part_of を入れるなら、Monika の EXTENSIONS.md のように法則（同値関係・半順序、`incomparable` と失敗の区別）を契約に書き、`extension test` 相当の検査（反対称 ⇒ 循環禁止）を同時に持つ。
+- **non-semantic edge annotation**: Monika は注釈を Sidecar の自由 JSON に置き、Core は等値（重複検出）しか解釈しない。raw edge 不変・注釈は別テーブル・provenance は注釈 field、の形の参照例。
+- **Sync freshness の read 以外への反映**: Monika は Resource ごとに `observe`／`refreshed` を設定で宣言し、全操作に同じく効かせる。操作ごとのフラグを増やす代わりに source ごとの方針宣言にする案。
+
+## [2026-12-25 00:19] file-back | 2026-11-11 の [[monika]] の比較を main に入れた
+- 上の 11-11 の項は branch に置いたままだったもの。log は末尾に置く決まりに従い、日付順には並べていない
+- [[monika]] に Updates を足した: 2026-12-05 に上流の `check` が変わったことと、[[link-to-a-range]] との関係
+- direct Markdown patch fallback: この worktree に `.grasp/file-back.sqlite` が無いので Markdown を直接直した。primary の store で `reconcile-markdown --dry-run` → reconcile を行うこと

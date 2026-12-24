@@ -2189,3 +2189,13 @@ Implemented [[gyazo-local-media]]: scan references, reuse local files, bounded f
 - nishio の案（2026-12-08、Monika を参考に）。新規 [[link-to-a-range]]、[[grasp-backlog]] に 1 節、index に 1 行。実装は決めていない
 - 一時ストアで確かめ、対話での見立てを直した: Cosense の JSON export に行 ID は無い。Markdown の行 ID は同じストアの再 import では引き継がれるが、新しいストアでは振り直され、同じ ID が別の行を指す
 - direct Markdown patch fallback: 新しい worktree に `.grasp/file-back.sqlite` が無いので Markdown を直接直した。primary の store で `reconcile-markdown --dry-run` → reconcile を行うこと
+
+## [2026-11-11 16:35] file back | [[monika]] を新設し、Monika v0.1.0 の実装を grasp の未決4つの参照実装として整理
+- [[monika]]（entities）: 川端薫の Monika（`KijitoraFinch/Monika` v0.1.0）を local clone で読み、grasp 側の示唆を4つに絞った。stable line identity の外側（ID を振れない対象は意味のセレクタ＋content 比較、Link ごとに見直す）／typed link の法則と検査器／辺の注釈は Sidecar の自由 JSON／Resource ごとの鮮度方針。逆引きをパイプで組む点は grasp と逆の選択として対照に置いた。
+- [[grasp-backlog]] 末尾に Updates: 2026-11-11 を追加（4項目、実装方針の決定ではなく参照）。index.md entities 表に1行。
+- 起点: 別の作業のセッションで西尾「この実装が grasp に参考になるところはある？」→「grasp との比較は grasp の wiki に」。local の codex/gyazo-local-media は origin/main と分岐していたため、origin/main から worktree（branch docs/monika-comparison）を切って write-first で実行。
+
+## [2026-12-25 00:19] file-back | 2026-11-11 の [[monika]] の比較を main に入れた
+- 上の 11-11 の項は branch に置いたままだったもの。log は末尾に置く決まりに従い、日付順には並べていない
+- [[monika]] に Updates を足した: 2026-12-05 に上流の `check` が変わったことと、[[link-to-a-range]] との関係
+- direct Markdown patch fallback: この worktree に `.grasp/file-back.sqlite` が無いので Markdown を直接直した。primary の store で `reconcile-markdown --dry-run` → reconcile を行うこと
