@@ -2183,3 +2183,9 @@ Implemented [[gyazo-local-media]]: scan references, reuse local files, bounded f
 - 触った頁: cosense-fetch-rate-limit、incremental-sync、grasp-v1-implemented、grasp-backlog
 - 12-24 の夜に Claude が読み、別の担当が 1 件ずつ根拠の頁を開いて確かめた分だけを当てた（西尾の go の後）
 - direct Markdown patch fallback: この checkout に `.grasp/file-back.sqlite` が無いので Markdown を直接直した。primary の store で `reconcile-markdown --dry-run` → reconcile を行うこと
+
+## [2026-12-24 21:28] file-back | 長い文書の範囲に向けてリンクを張る案の検討
+
+- nishio の案（2026-12-08、Monika を参考に）。新規 [[link-to-a-range]]、[[grasp-backlog]] に 1 節、index に 1 行。実装は決めていない
+- 一時ストアで確かめ、対話での見立てを直した: Cosense の JSON export に行 ID は無い。Markdown の行 ID は同じストアの再 import では引き継がれるが、新しいストアでは振り直され、同じ ID が別の行を指す
+- direct Markdown patch fallback: 新しい worktree に `.grasp/file-back.sqlite` が無いので Markdown を直接直した。primary の store で `reconcile-markdown --dry-run` → reconcile を行うこと
