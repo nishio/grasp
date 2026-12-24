@@ -174,6 +174,10 @@ v1 stable surface は read line。Markdown-backed `append-log` / `write-page` / 
 - 型付けを著者宣言にするか AI ingest 時に自動推定するか（「最初は無印、重要になったら型」「型語彙を増やしすぎない」。整理を runtime/AI に逃がす方針なら型推定は AI 側に寄せる）。
 - 多重所属自体は既に持つ。デライトが足すのは遠近＝前景/後景の順序。edge 属性として持つか、`read` 出力でどう見せ分けるか。
 
+### 長い文書の範囲に向けたリンク（検討のみ、実装は未決）
+
+nishio の案（2026-12-08）。始まりの行〜終わりの行を、対象の本文に手を入れずに指す。行 ID だけでは、作り直したストアや Cosense の再 import で黙って別の行を指すので、張った時の本文の保存と照合が要る。検討と実装前に測ることは [[link-to-a-range]]。
+
 ### stable line identity
 
 `page.id:line-index` は **安定 line ID でなく positional locator**（行挿入で後続 locator が変わる）。content hash は本文編集で、line index は挿入で identity が変わるため不可＝**stable ID requires memory**。identity 層では `line.id`（opaque stable）と `line_index`（current order）を別列にする。要件:
