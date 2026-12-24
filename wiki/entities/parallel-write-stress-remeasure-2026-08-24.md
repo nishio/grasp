@@ -2,9 +2,9 @@
 type: entity
 summary: 2026-08-24 に write 側の2ブロッカー（projection コストの density 超線形／並行書き込みの silent lost）を現行版（schema 14）で再測定した記録。両方とも再現しない。Part A=7 corpus の size ladder（39–505 md）で export-markdown 生成時間は edges にほぼ線形・505p/1万edgeで 0.88s（超線形なし、[[mode2-parallel-edit-stress-2026-06-30]] の 25s timeout は再現せず）。Part B=8 writer×25 の並行 append-log 同一ページ（200）と write-page 別ページ全projection export（200）で消失0・`database is locked`0・projection clobber 0（06-30 の 50中24 silent lost は再現せず）。∴ write プリミティブは並行安全になっている（SQLite write ロック待機で直列化＝消失なしが最も自然な説明）。残る壁は write 消失でなく runbook/協調層で、本 session 自身が postwrite の file-back lock 消失でガード停止を踏んだのが live evidence。
 sources:
-  - `~/.grasp/grasp.sqlite` 由来ではなく throwaway temp store（accessism/wiki 等の markdown import）、schema v14
+  - `~/.grasp/grasp.sqlite` 由来ではなく throwaway temp store（wiki B 等の markdown import）、schema v14
   - session stress harness 2026-08-24: `scratchpad/fn_probe.py` の write 版（Part A `stress/`、Part B `stressB/`）
-  - Part A ladder: connecting-dot(39) vt-wiki(40) accessism(56) lenchi(75) kozaneba(108) monika(224) llm-wiki(505) を temp store に import → `export-markdown` 生成/`--check` を計測
+  - Part A ladder: connecting-dot(39) wiki A(40) wiki B(56) lenchi(75) kozaneba(108) monika(224) llm-wiki(505) を temp store に import → `export-markdown` 生成/`--check` を計測
   - Part B: temp store + temp output に 8 thread が別プロセス grasp を並行起動
   - live incident: 本 session の file-back postwrite で `.grasp/file-back.lock.json` が消失し `check_file_back_postwrite.py` が停止（内容は strict green、手動検証で代替）
 id: 0bbe0c02c7888cd0c6958160
@@ -24,9 +24,9 @@ write 側の2ブロッカーを現行版で再測定した。両ブロッカー�
 
 | corpus | pages | lines | edges | e/p | gen_s | chk_s | ms/edge |
 |---|---|---|---|---|---|---|---|
-| vt-wiki | 40 | 2,545 | 285 | 7.1 | 0.14 | 0.26 | 0.49 |
+| wiki A | 40 | 2,545 | 285 | 7.1 | 0.14 | 0.26 | 0.49 |
 | connecting-dot | 39 | 3,440 | 440 | 11.3 | 0.17 | 0.10 | 0.39 |
-| accessism | 56 | 4,054 | 483 | 8.6 | 0.18 | 0.23 | 0.37 |
+| wiki B | 56 | 4,054 | 483 | 8.6 | 0.18 | 0.23 | 0.37 |
 | lenchi | 75 | 4,334 | 1,120 | 14.9 | 0.19 | 0.15 | 0.17 |
 | kozaneba | 108 | 12,393 | 2,197 | 20.3 | 0.28 | 0.23 | 0.13 |
 | monika | 224 | 25,354 | 4,031 | 18.0 | 0.46 | 0.27 | 0.11 |
@@ -59,7 +59,7 @@ goal 1 の残作業は再定義される:
 - **直列化 vs 並列のスループット未測定**。消失0が SQLite write ロック直列化で達成されているなら、並行 write の実効スループットは単一書き手上限。200 write を並行 vs 逐次で wall-clock 比較すれば確定する。次に測る候補。
 - 消失0が直列化由来なら、[[mode2-parallel-edit-stress-2026-06-30]] の `claim-page` lease は**消失防止としては不要**になり、役割は in-flight 可視化へ移る（lease の ~50% skip=throughput 半減の前提が変わる）。
 - 本 session の lock 消失の**根本原因が未特定**。write-start/write-page/postwrite のどれが lock を解放/消去したか、runbook を再走して再現・切り分けが要る。
-- Part B は throwaway temp store（accessism 56p 級）での measurement。goal の想定する grasp-wiki/nishio 級の高密度 store での長い real dogfood は未実施（[[parallel-agent-substrate-goal]] 2026-06-28 audit の future monitoring と同じ留保）。
+- Part B は throwaway temp store（wiki B、56p 級）での measurement。goal の想定する grasp-wiki/nishio 級の高密度 store での長い real dogfood は未実施（[[parallel-agent-substrate-goal]] 2026-06-28 audit の future monitoring と同じ留保）。
 
 ## Updates
 

@@ -2199,3 +2199,7 @@ Implemented [[gyazo-local-media]]: scan references, reuse local files, bounded f
 - 上の 11-11 の項は branch に置いたままだったもの。log は末尾に置く決まりに従い、日付順には並べていない
 - [[monika]] に Updates を足した: 2026-12-05 に上流の `check` が変わったことと、[[link-to-a-range]] との関係
 - direct Markdown patch fallback: この worktree に `.grasp/file-back.sqlite` が無いので Markdown を直接直した。primary の store で `reconcile-markdown --dry-run` → reconcile を行うこと
+
+## [2026-12-25 00:34] docs | 非公開の repo の名前を 3 ページから外した
+- [[parallel-write-stress-remeasure-2026-08-24]] の測定対象 2 つを「wiki A」「wiki B」と書き換え、[[delivery-cli-plus-skill]] と [[whole-store-graph-and-cross-project-edges]] の名前とパスを一般の書き方にした。数値と結論は変えていない
+- direct Markdown patch fallback: この worktree に `.grasp/file-back.sqlite` が無いので Markdown を直接直した。primary の store で `reconcile-markdown --dry-run` → reconcile を行うこと
