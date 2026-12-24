@@ -3,7 +3,7 @@ type: decision
 summary: grasp を AI に使わせる面（delivery）は CLI + Agent Skill。旧 SPEC Open Q「純 CLI か MCP か」への決着。nishio の cosense-cli が実証したパターン（CLI は Skill 用、責任境界を cli-vs-skill で SSoT 分割）を踏襲。MCP は当面採らない（将来併設の余地は残す）
 sources:
   - nishio 指示 2026-06-23「Skills にする選択肢が出てないのはおかしい。cosense-cli の repo はあれは Skills」
-  - /Users/nishio/monika-mentoring-wiki/work/cosense-cli（package.json="Agent Skill 用の CLI", docs/guidelines/cli-vs-skill.md, skills/cosense/）
+  - cosense-cli の local clone（package.json="Agent Skill 用の CLI", docs/guidelines/cli-vs-skill.md, skills/cosense/）
   - 旧 SPEC.md Open Q「Codex からの呼び方: 純 CLI か MCP server 化か」
   - nishio 指示 2026-06-23「長大ページは Skills 側で subagent にするべき。CLI 側のサポートではないのでは」
 ---
