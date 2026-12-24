@@ -9,7 +9,7 @@ import unicodedata
 from typing import Any
 from urllib.parse import unquote, urlsplit
 
-from .cosense import Edge, Line, Page, normalize_title, parse_cosense_hash_tag
+from .cosense import Edge, Line, Page, normalize_title, parse_cosense_hash_tag, single_line_text
 
 
 @dataclass(frozen=True)
@@ -162,6 +162,8 @@ class MarkdownMirror:
 def markdown_page_record_from_file(root: str | Path, path: str | Path) -> MarkdownPageRecord:
     root = Path(root)
     path = Path(path)
+    # Every read of a Markdown page file (import, refresh, hydrate) parses it here.
+    require_markdown_source_inside_folder(root, path)
     relative_path = path.relative_to(root)
     stat = path.stat()
     raw_bytes = path.read_bytes()
@@ -290,6 +292,39 @@ def normalize_exclude_dirs(exclude_dirs: tuple[str, ...] | list[str]) -> tuple[s
     return tuple(sorted(normalized))
 
 
+class MarkdownSourceOutsideFolderError(ValueError):
+    """A Markdown source path resolves (through a symlink) outside its folder."""
+
+
+def markdown_source_is_inside_folder(root: str | Path, path: str | Path) -> bool:
+    """Return True when path, after resolving symlinks in it and its parents, stays inside root.
+
+    Every read, write, directory creation and removal of a Markdown file in the folder checks
+    this. A symlink inside the folder must also not lead into a hidden part ("." prefix, e.g.
+    .git/config or .obsidian/...), which listing the folder skips; a path that is not changed
+    by resolving may name a hidden part itself (e.g. write-page --create --path .drafts/x.md).
+    """
+    root_resolved = Path(root).resolve()
+    resolved = Path(path).resolve()
+    if not resolved.is_relative_to(root_resolved):
+        return False
+    resolved_parts = resolved.relative_to(root_resolved).parts
+    if not any(part.startswith(".") for part in resolved_parts):
+        return True
+    try:
+        given_parts = Path(path).relative_to(root).parts
+    except ValueError:
+        given_parts = ()
+    return given_parts == resolved_parts
+
+
+def require_markdown_source_inside_folder(root: str | Path, path: str | Path) -> None:
+    if not markdown_source_is_inside_folder(root, path):
+        raise MarkdownSourceOutsideFolderError(
+            f"Markdown source path resolves outside the Markdown folder (or into a hidden folder): {path}"
+        )
+
+
 def iter_markdown_files(root: Path, *, exclude_dirs: tuple[str, ...] = ()) -> list[Path]:
     excluded = set(exclude_dirs)
     return [
@@ -297,6 +332,7 @@ def iter_markdown_files(root: Path, *, exclude_dirs: tuple[str, ...] = ()) -> li
         for path in sorted(root.rglob("*.md"))
         if not any(part.startswith(".") for part in path.relative_to(root).parts)
         and not any(part in excluded for part in path.relative_to(root).parts[:-1])
+        and markdown_source_is_inside_folder(root, path)
     ]
 
 
@@ -306,7 +342,8 @@ def markdown_page_id(relative_path: Path) -> str:
 
 
 def markdown_title(path: Path) -> str:
-    return path.stem
+    # A file name can contain line breaks (git keeps them); a page title cannot.
+    return single_line_text(path.stem)
 
 
 def first_markdown_h1_title(lines: list[str]) -> str | None:
@@ -610,7 +647,7 @@ def first_frontmatter_value(values: dict[str, list[tuple[str, int]]], key: str) 
 
 
 def frontmatter_graph_role(values: dict[str, list[tuple[str, int]]]) -> str:
-    candidates = []
+    candidates: list[str] = []
     for key in ("graph_role", "role", "layer"):
         candidates.extend(value for value, _ in values.get(key, []))
     candidates.extend(value for value, _ in values.get("type", []))
@@ -833,8 +870,8 @@ def parse_markdown_line_link_targets(
         if start + 1 >= len(text) or text[start + 1] != "[":
             inline_link = markdown_inline_link_target_at(text, start)
             if inline_link is not None:
-                target, end = inline_link
-                links.append(target)
+                inline_target, end = inline_link
+                links.append(inline_target)
                 index = end
                 continue
             index += 1
@@ -896,7 +933,7 @@ def markdown_wikilink_link_target(content: str) -> MarkdownLinkTarget | None:
     title = markdown_path_link_target(path_part) if path_part.strip() else ""
     if not title and not fragment:
         return None
-    return MarkdownLinkTarget(title=title, fragment=fragment or None)
+    return MarkdownLinkTarget(title=title or "", fragment=fragment or None)
 
 
 def markdown_inline_link_target_at(text: str, start: int) -> tuple[MarkdownLinkTarget, int] | None:

@@ -73,6 +73,14 @@ sync 改善の候補:
 - hosted `lines[].id` は `1.14.0` 以降 `lines.external_line_id` に保存済みで、local `lines.line_id`（grasp-managed locator）とは混ぜない。上の 2026-06-29 時点の observed-only 記述はこの後続実装で更新された。
 - internal reuse payload の `external_line_id` も extractor が round-trip する。同一 criteria の partial `acquire` が page を remote fetch せず再利用しても、refresh 済み hosted line IDs を NULL に戻さない。
 
+## Update (2026-12-05): 通常同期の停止条件と、削除の確定条件が変わった
+
+上の「stored と updated が一致する run に達したら停止」は、時点の記録が無い store だけの動きになった。現行の条件は `docs/cosense.md` と [[grasp-v1-implemented]] の sync facts。
+
+- 通常同期は、前回確かめた時点（`verified_through`、hosted の更新時刻）以下で、手元と変わらない、ピン留めされていないページに当たるまで降りる。時点は JSON export の import と、最後まで調べて中断しなかった sync が記録する。記録が無い store（この変更より前に作った store と、`acquire --full-list` で作った store）では従来どおり最初の変わらないページで止まり、`sync_without_verified_point` を返す。この場合、通常同期は完了しても時点を作らず、`--full-reconcile` を一度完了させると記録される。
+- `--limit` に先に達した回は `complete=false`（`recent_sync_limit_reached`）で、時点を進めない。
+- `--full-reconcile` の削除は、確定の直前に先頭から一覧を取り直し、1 応答に総件数と全件の ID がそろい、削除候補がその中に無い時だけ確定する。そうでなければ削除を保留し `complete=false` を返す。
+
 ## 帰結
 
 - import adapter は **2モード**: bulk seed（export）と incremental delta（cosense-cli）。native store（[[persistence-custom-format]]）はどちらの入力も同じ正規化先。

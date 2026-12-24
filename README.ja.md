@@ -109,6 +109,28 @@ clone せずに入れる場合は `pipx install git+https://github.com/nishio/gr
 既定の store は `~/.grasp/grasp.sqlite` です。1つの store に複数 project を入れられます。
 読む対象は `--project` で選びます。
 
+### Cosense の最近の更新行を読む
+
+```bash
+grasp stream --since 2026-01-01T00:00:00Z \
+  --project sample-notes --project sample-lab --json
+```
+
+`--since` 以上、`--until` 未満（省略時は現在）の更新行を読みます。ページは該当行の
+最新更新が新しい順です。各ページで `--lines-per-page` を超えた場合は新しい行を選び、
+元のページの行順に並べて表示します。ページ数は `--limit` で指定できます。
+コマンドの後ろの `--project` は複数指定でき、前に置いた `--project` や `GRASP_PROJECT`
+より優先します。どちらの指定もなければ手元の Cosense プロジェクトをすべて読みます。
+
+対象はローカルに保存された各行の現在の版です。ローカル編集があれば、その行の時刻も
+並び順に使います。同期や既読状態の記録は行いません。
+ローカルの行 ID と、取得できた場合の元の行 ID は別に返します。スキーマ 13 のストアも
+再構築せず読めますが、元の行 ID は格納されていません。プロジェクト名はローカルの別名です。
+各プロジェクトの取り込み時刻と、保存されていれば元のエクスポート時刻を示します。
+オンライン取得では取得時刻とその時点の収集範囲（部分取得か全一覧か）を示します。
+これらの記録で、リモートの現在の取得範囲を確認できるわけではありません。
+読み取り専用で開いても、SQLite が通常の WAL 補助ファイルを管理する場合があります。
+
 ## AI エージェントに持たせる
 
 `grasp` は人間が毎回コマンドを覚えて叩くためだけの道具ではありません。Claude Code
@@ -160,3 +182,36 @@ dogfooding 用 alpha surface です。通常の利用では、まず読み取り
 ## License
 
 MIT
+
+## Local Gyazo images
+
+```sh
+grasp --store library.sqlite --project notes images scan
+grasp --store library.sqlite --project notes images fetch --reuse-dir ./saved-images --local-only
+grasp --store library.sqlite --project notes images fetch --limit 20 --timeout 4
+grasp --store library.sqlite --project notes images list --page-id PAGE_ID
+grasp --store library.sqlite --project notes images fetch --retry-failed --limit 20
+```
+
+Source notes stay unchanged. Images and reference/status metadata live in
+`library.sqlite.assets/`; retain this directory for offline use. Scanning only
+covers locally materialized pages. Failed downloads are recorded and can be
+retried; saved images are reused. Local reuse accepts exact Gyazo-ID filenames
+and records provenance, without promising original resolution. Authenticated
+images and video are not supported. See [media contract](wiki/entities/gyazo-local-media.md).
+
+### Page cards and diagram analysis
+
+```sh
+grasp --store library.sqlite images scan
+grasp --store library.sqlite cards --saved-only --limit 40
+grasp --store library.sqlite --project notes cards --page-id PAGE_ID
+grasp --store library.sqlite images import-vt --vt-dir /path/to/vt-data
+grasp --store library.sqlite cards --query mediator
+```
+
+Cards preserve project identity and return cached-image previews. Connection context
+separates explicit links, shared-image references and same-title suggestions. VT's
+existing catalog/description and optional historical-index JSON snapshots are read
+without modification; AI descriptions and review provenance remain separate. See
+[the contract and supported formats](wiki/entities/page-cards-and-image-analysis.md).

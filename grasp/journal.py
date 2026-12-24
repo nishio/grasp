@@ -68,7 +68,7 @@ def append_journal_event(path: Path, event: dict[str, Any]) -> None:
 
 
 def read_journal_events(path: Path) -> list[dict[str, Any]]:
-    events = []
+    events: list[dict[str, Any]] = []
     if not path.exists():
         return events
     with path.open(encoding="utf-8") as handle:

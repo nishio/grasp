@@ -16,7 +16,7 @@ import sys
 import tempfile
 import time
 from textwrap import dedent
-from typing import Any
+from typing import Any, TypedDict
 
 from . import __version__
 from .cosense import normalize_title
@@ -27,6 +27,7 @@ from .markdown import (
     MarkdownCollisionError,
     MarkdownMirror,
     iter_markdown_files,
+    markdown_source_is_inside_folder,
     markdown_projection_text,
     markdown_wikilink_target,
     parse_frontmatter_values,
@@ -41,6 +42,7 @@ from .sqlite_store import (
     insert_store_event,
     recover_store_from_import_cache,
 )
+from .stream import read_stream, stream_limit, stream_timestamp
 
 
 LOG_ENTRY_HEADING_RE = re.compile(r"^## \[(?P<timestamp>[^\]]+)\]\s+(?P<op>[^|]+?)\s*\|\s*(?P<summary>.*)$")
@@ -171,8 +173,19 @@ def resolve_read_refresh(args: argparse.Namespace) -> bool:
     return bool(value)
 
 
+class GraspArgumentParser(argparse.ArgumentParser):
+    def error(self, message: str):  # type: ignore[override]
+        # Error messages are one line and can quote stored titles and paths: a line break
+        # in them is shown as an escape too.
+        super().error(escape_text_value(message))
+
+    def error_lines(self, lines: list[str]):
+        """Exit with a message of several lines; each line is escaped like error()."""
+        super().error("\n".join(escape_text_value(line) for line in lines))
+
+
 def build_parser() -> argparse.ArgumentParser:
-    parser = argparse.ArgumentParser(
+    parser = GraspArgumentParser(
         prog="grasp",
         formatter_class=GraspHelpFormatter,
         description=dedent(
@@ -472,6 +485,35 @@ def build_parser() -> argparse.ArgumentParser:
     )
     history_parser.add_argument("query", help="Page/topic string to search for in log records.")
     add_log_record_query_arguments(history_parser, include_positional_query=True)
+
+    stream_parser = add_command_parser(
+        subparsers,
+        "stream",
+        help="Read recently updated Cosense lines from the local store.",
+        description="List pages by latest matching line update and show retained lines in page order.",
+        returns="store_schema_version, since_inclusive, until_exclusive, seen_through, opened_at, projects[], more_pages, pages[]",
+        examples=[
+            "grasp --project sample-notes stream --since 2026-01-01T00:00:00Z",
+            "grasp stream --project sample-notes --project sample-lab --since 2026-01-01T00:00:00Z --json",
+        ],
+        notes=[
+            "Command-local --project options override the global --project or GRASP_PROJECT.",
+            "Without a project selector, include all local Cosense projects.",
+            "Projects are local namespaces. Stable local line IDs and external source line IDs are distinct.",
+            "Times in JSON are Unix seconds. Export time and hosted acquisition coverage describe their source snapshot.",
+            "Neither a local import time nor an acquisition record establishes the current remote coverage.",
+            "Stores from schema 13 have no external source line IDs. Stream reads those stores without rebuilding them.",
+            "Reads current materialized rows only. No history, remote sync, or schema recovery.",
+        ],
+    )
+    stream_parser.add_argument("--project", action="append", dest="stream_projects", metavar="NAME",
+                               help="Local Cosense namespace. Repeat to read multiple projects.")
+    stream_parser.add_argument("--since", required=True, type=stream_timestamp, help="Inclusive ISO 8601 time with offset.")
+    stream_parser.add_argument("--until", type=stream_timestamp, help="Exclusive ISO 8601 time with offset. Defaults to now.")
+    stream_parser.add_argument("--seen-through", type=stream_timestamp, help="Optional inclusive reading checkpoint.")
+    stream_parser.add_argument("--opened-at", type=stream_timestamp, help="Optional view-open time for line markers.")
+    stream_parser.add_argument("--limit", type=stream_limit, default=10, help="Maximum pages.")
+    stream_parser.add_argument("--lines-per-page", type=stream_limit, default=12, help="Maximum matching lines per page.")
 
     activity_parser = add_command_parser(
         subparsers,
@@ -1689,7 +1731,8 @@ def build_parser() -> argparse.ArgumentParser:
         returns=(
             "project_url, mode, dry_run, sync_allowed, inspected, manifest_count, changed, updated, "
             "missing_local, renamed, deleted, skipped_nonpersistent[], stopped_at|null, changed_pages[], "
-            "missing_local_pages[], renamed_pages[], deleted_pages[], tombstoned_pages[], line_id_policy, diagnostic|null"
+            "missing_local_pages[], renamed_pages[], deleted_pages[], tombstoned_pages[], complete, commit_every, fetch_order, "
+            "interrupted|null, retries|null, line_id_policy, diagnostic|null"
         ),
         examples=[
             "grasp sync https://scrapbox.io/nishio/ --limit 20 --dry-run",
@@ -1701,15 +1744,26 @@ def build_parser() -> argparse.ArgumentParser:
             "Requires @helpfeel/cosense-cli's `cosense` binary in PATH and a working login.",
             "Global --store selects the local store to update.",
             "sync is for full hosted mirrors. Partial acquisition namespaces should be refreshed by rerunning acquire with the same criteria.",
+            "A recorded hosted source must match the requested project URL. A refused sync exits with status 1.",
             "Hosted lines[].id is stored separately as lines.external_line_id and is never mixed into local lines.line_id.",
+            "Sync checks list-page descriptions for rewritten text. When a page is renamed, it also checks local links for sources outside the preview or recent scan.",
+            "For an allowed sync, complete=true means the selected scan and its planned work finished. "
+            "Dry runs only plan changes. Recent sync leaves deletions unchecked. Full reconciliation compares "
+            "list metadata and reads selected bodies at different times.",
+            "Sources found only through a rename are fetched first. Listed changes follow in oldest-first order for recent sync or manifest order for full reconciliation. Each batch of --commit-every fetched pages is saved. If a read still fails after the retry budget (HTTP 429 / 5xx), sync keeps the committed pages, returns complete=false with a sync_interrupted diagnostic, and exits 1. Rerunning resumes outstanding changes.",
+            "Retry waits use exponential backoff (GRASP_COSENSE_MAX_RETRIES / GRASP_COSENSE_RETRY_BASE_SECONDS / GRASP_COSENSE_RETRY_MAX_SECONDS), and honor a Retry-After hint if the cosense CLI prints one (capped by GRASP_COSENSE_RETRY_AFTER_MAX_SECONDS).",
         ],
     )
     sync_parser.add_argument("project_url", help="Hosted Cosense/Scrapbox project URL, e.g. https://scrapbox.io/nishio/.")
     sync_parser.add_argument("--limit", type=int, default=100, help="Maximum listPages entries to inspect.")
-    sync_parser.add_argument("--batch-size", type=int, default=100, help="listPages page size.")
+    sync_parser.add_argument(
+        "--batch-size", type=int, default=100,
+        help="Maximum entries per listPages response. Confirming deletions requires all hosted IDs in one counted response.",
+    )
     sync_parser.add_argument("--cosense-command", default="cosense", help="cosense CLI binary.")
     sync_parser.add_argument("--dry-run", action="store_true", help="List changed pages without fetching/upserting them.")
     sync_parser.add_argument("--full-reconcile", action="store_true", help="Walk the full hosted manifest and reconcile missing, renamed, and deleted pages.")
+    sync_parser.add_argument("--commit-every", type=int, default=50, help="Commit fetched pages to the store every N pages, so an interrupted sync keeps its progress.")
 
     refresh_page_parser = add_command_parser(
         subparsers,
@@ -1806,6 +1860,30 @@ def build_parser() -> argparse.ArgumentParser:
     unresolved_parser.add_argument("--limit", type=int, default=50, help="Maximum unresolved targets to return.")
     unresolved_parser.add_argument("--hydrate-limit", type=int, default=0, help="For incomplete Markdown graphs, hydrate up to this many source files before ranking unresolved targets.")
 
+    images_parser = add_command_parser(
+        subparsers, "images", help="Scan, reuse and cache referenced Gyazo images locally.",
+        description="Read source notes without changing them; keep resumable image state in a grasp-owned sidecar cache.",
+        returns="cache_dir, project, images, references, states; list adds items[] with references and local_path; fetch adds counters",
+        examples=["grasp --project notes images scan", "grasp --project notes images fetch --reuse-dir ~/saved-images --local-only", "grasp --project notes images fetch --limit 20", "grasp --project notes images list --page-id ID"],
+        notes=["Only canonical 32-hex Gyazo references in materialized lines are scanned; this does not hydrate an incomplete graph.", "Cache defaults to <store>.assets; source note store is read-only. Saved images are not fetched again.", "Local candidates use exact image-id filenames; extension and byte signature are checked. Original-vs-thumbnail provenance depends on the chosen source folder.", "Network failures are recorded, not fatal. Use --retry-failed to retry. No authentication is attempted.", "--limit bounds network attempts for fetch; local reuse processes all referenced candidates."])
+    images_parser.add_argument("action", choices=["scan", "fetch", "list", "status", "import-vt"])
+    images_parser.add_argument("--vt-dir", type=Path, help="VT repository or data directory for import-vt; source files are read-only.")
+    images_parser.add_argument("--cache-dir", type=Path)
+    images_parser.add_argument("--reuse-dir", type=Path, action="append", default=[])
+    images_parser.add_argument("--page-id")
+    images_parser.add_argument("--image-id", action="append", default=[])
+    images_parser.add_argument("--limit", type=int, default=50)
+    images_parser.add_argument("--offset", type=int, default=0)
+    images_parser.add_argument("--local-only", action="store_true")
+    images_parser.add_argument("--retry-failed", action="store_true")
+    images_parser.add_argument("--timeout", type=float, default=5)
+
+    cards_parser = add_command_parser(subparsers, "cards", help="Browse page cards and cross-project connections.", description="Read page cards with cached image previews, or a page connection context; no network or source-note writes.", returns="items,total,next_offset; with --page-id: outgoing,incoming,shared_images,same_title,analyses,truncated", examples=["grasp cards --saved-only --limit 40", "grasp --project notes cards --page-id PAGE_ID"], notes=["Page identity is (project,id). Same-title matches and shared-image references are separate from explicit graph links.", "Image references must first be indexed with images scan; VT analysis snapshots with images import-vt --vt-dir DIR."])
+    cards_parser.add_argument("--query", default="")
+    cards_parser.add_argument("--saved-only", action="store_true")
+    cards_parser.add_argument("--limit", type=int, default=40)
+    cards_parser.add_argument("--offset", type=int, default=0)
+    cards_parser.add_argument("--page-id")
     return parser
 
 
@@ -2250,7 +2328,7 @@ def log_entry_content_fingerprint(payload: dict[str, Any]) -> str:
 
 
 def is_log_entry_file(frontmatter_values: dict[str, list[tuple[str, int]]]) -> bool:
-    candidates = []
+    candidates: list[str] = []
     for key in ("type", "role", "graph_role", "layer"):
         candidates.extend(value for value, _ in frontmatter_values.get(key, []))
     return any(normalize_log_frontmatter_token(value) == "log_entry" for value in candidates)
@@ -3091,7 +3169,7 @@ def try_claim_page_once(
     store: SQLiteStore,
     args: argparse.Namespace,
     *,
-    metadata: dict[str, str],
+    metadata: EventMetadata,
     session_id: str,
 ) -> tuple[dict[str, Any] | None, list[dict[str, Any]], dict[str, str] | None]:
     target: dict[str, str] | None = None
@@ -3235,8 +3313,8 @@ def current_page_claims(
     for event in store.events(project=store._selected_project_or_none(), limit=None):
         event_type = str(event.get("event_type") or "")
         if event_type == "page_claim":
-            claim = page_claim_from_event(event, now=now)
-            claims_by_id[claim["claim_event_id"]] = claim
+            new_claim = page_claim_from_event(event, now=now)
+            claims_by_id[new_claim["claim_event_id"]] = new_claim
         elif event_type == "page_claim_release":
             payload = event.get("payload") or {}
             claim_event_id = str(payload.get("claim_event_id") or "")
@@ -3526,7 +3604,12 @@ def guard_projection_overwrite_before_export(output: Path, preview: dict[str, An
     )
 
 
-def event_metadata(args: argparse.Namespace) -> dict[str, str]:
+class EventMetadata(TypedDict):
+    actor: str
+    session_id: str
+
+
+def event_metadata(args: argparse.Namespace) -> EventMetadata:
     return {
         "actor": str(getattr(args, "actor", "") or "").strip(),
         "session_id": str(getattr(args, "session_id", "") or "").strip(),
@@ -3784,6 +3867,13 @@ def run_rename_page(store: SQLiteStore, args: argparse.Namespace) -> dict[str, A
         **event_metadata(args),
     )
     def project_rename() -> dict[str, Any]:
+        # Check the file to remove before reading or writing any file, so that a refused
+        # removal leaves no new file behind (the store is reverted).
+        removable_previous_projection_file(
+            args.output,
+            rename_result["previous_source_path"],
+            rename_result["source_path"],
+        )
         guard_dirty_projection_paths(
             store,
             args.output,
@@ -3847,9 +3937,9 @@ def run_reconcile_markdown(store: SQLiteStore, args: argparse.Namespace) -> dict
     log_sections = []
     log_current_differs = False
     if semantic_log_before is not None:
-        log_target = _safe_replay_output_path(args.output, log_source_path)
-        if log_target.exists() and not log_target.is_dir():
-            current_log_text = log_target.read_text(encoding="utf-8")
+        log_path = _safe_replay_output_path(args.output, log_source_path)
+        if log_path.exists() and not log_path.is_dir():
+            current_log_text = log_path.read_text(encoding="utf-8")
             log_current_differs = current_log_text != semantic_log_before["text"]
             if log_current_differs:
                 log_sections = missing_log_sections(
@@ -6072,8 +6162,8 @@ def version_bump_revert_plan(
 
     candidates: list[dict[str, Any]] = []
     for event in window_events:
-        event_versions = set(versions_by_event_id.get(str(event.get("event_id") or ""), []))
-        if not event_versions & plan_version_set:
+        event_versions = versions_by_event_id.get(str(event.get("event_id") or ""), [])
+        if plan_version_set.isdisjoint(event_versions):
             excluded_events.append(
                 revert_plan_event_summary(
                     event,
@@ -7805,7 +7895,12 @@ def _safe_replay_relative_path(relative_path: str) -> str:
 
 def _safe_replay_output_path(output: Path, relative_path: str) -> Path:
     relative = Path(_safe_replay_relative_path(relative_path))
-    return output / relative
+    target = output / relative
+    # reconcile-markdown reads these files into the store, and replay/revert write them:
+    # a symlinked file or parent directory must not lead outside the output folder.
+    if not markdown_source_is_inside_folder(output, target):
+        raise ValueError(f"Markdown projection path resolves outside the output folder (or into a hidden folder): {target}")
+    return target
 
 
 def _compare_or_write_replay_projection(
@@ -7822,8 +7917,10 @@ def _compare_or_write_replay_projection(
     changed_files: list[str] = []
     missing_files: list[str] = []
     written_files: list[str] = []
+    # Check every path before comparing or writing any file.
+    targets = {relative_path: _safe_replay_output_path(output, relative_path) for relative_path in projections}
     for relative_path, text in sorted(projections.items()):
-        target = _safe_replay_output_path(output, relative_path)
+        target = targets[relative_path]
         if not target.exists():
             missing_files.append(relative_path)
             if not check:
@@ -7928,7 +8025,7 @@ def main(argv: list[str] | None = None) -> int:
         return 0
 
     if args.command == "import-log-records" and not args.store.exists():
-        parser.error(store_missing_error(args.store))
+        parser.error_lines(store_missing_error(args.store))
 
     if args.command == "import-forest":
         try:
@@ -7961,19 +8058,19 @@ def main(argv: list[str] | None = None) -> int:
         return 0
 
     if args.command in {"log-records", "history"}:
-        store: SQLiteStore | None = None
+        history_store: SQLiteStore | None = None
         try:
             if args.store.exists():
-                store = SQLiteStore(args.store, project=args.project, for_write=False)
-                if not store.schema_ok():
-                    store.close()
-                    store = None
-            result = run_log_records(args, store=store)
+                history_store = SQLiteStore(args.store, project=args.project, for_write=False)
+                if not history_store.schema_ok():
+                    history_store.close()
+                    history_store = None
+            result = run_log_records(args, store=history_store)
         except ValueError as error:
             parser.error(str(error))
         finally:
-            if store is not None:
-                store.close()
+            if history_store is not None:
+                history_store.close()
         emit_result(args, result)
         return 0
 
@@ -7984,7 +8081,20 @@ def main(argv: list[str] | None = None) -> int:
         if args.command == "stats":
             emit_result(args, store_missing_stats(args.store))
             return 0
-        parser.error(store_missing_error(args.store))
+        parser.error_lines(store_missing_error(args.store))
+
+    if args.command == "stream":
+        global_project = (args.project or "").strip()
+        projects = args.stream_projects or ([global_project] if global_project else [])
+        try:
+            result = read_stream(
+                args.store, projects, since=args.since, until=args.until, limit=args.limit,
+                lines_per_page=args.lines_per_page, seen_through=args.seen_through, opened_at=args.opened_at,
+            )
+        except ValueError as error:
+            parser.error(str(error))
+        emit_result(args, result)
+        return 0
 
     idle_hydration_requested = command_idle_hydration_requested(args)
     store_for_write = (
@@ -7997,8 +8107,11 @@ def main(argv: list[str] | None = None) -> int:
         )
         or idle_hydration_requested
     )
-    store: SQLiteStore | None = SQLiteStore(args.store, project=args.project, for_write=store_for_write)
+    store: SQLiteStore | None
+    store = SQLiteStore(args.store, project=args.project, for_write=store_for_write)
     try:
+        if args.command in {"images", "cards"} and not store.schema_ok():
+            parser.error("media browsing requires a current-schema store; refusing automatic source-store recovery")
         if args.command != "stats" and not store.schema_ok():
             schema_version = store.schema_version()
             store.close()
@@ -8029,6 +8142,8 @@ def main(argv: list[str] | None = None) -> int:
     if args.command == "reconcile-markdown" and not result.get("ok"):
         return 1
     if args.command == "write-status" and args.strict and not result.get("strict_ok"):
+        return 1
+    if args.command == "sync" and result.get("complete") is False:
         return 1
     return 0
 
@@ -8063,36 +8178,88 @@ def store_missing_stats(store_path: Path) -> dict[str, Any]:
     }
 
 
-def store_missing_error(store_path: Path) -> str:
-    return (
-        f"store does not exist: {store_path}\n"
-        "Create it from a Cosense JSON export: grasp import --cosense <json>\n"
-        "Or index a read-only Markdown folder mirror: grasp import --markdown <folder>\n"
-        "Or acquire hosted pages without admin export: grasp acquire <project-url> --search <query>\n"
-        "Or choose another store: grasp --store <path> <command>"
-    )
+def store_missing_error(store_path: Path) -> list[str]:
+    return [
+        f"store does not exist: {store_path}",
+        "Create it from a Cosense JSON export: grasp import --cosense <json>",
+        "Or index a read-only Markdown folder mirror: grasp import --markdown <folder>",
+        "Or acquire hosted pages without admin export: grasp acquire <project-url> --search <query>",
+        "Or choose another store: grasp --store <path> <command>",
+    ]
+
+
+# Unicode control characters (category Cc: C0, DEL, C1) and the line and
+# paragraph separators (Zl U+2028, Zp U+2029). Text output keeps newline and tab.
+OUTPUT_CONTROL_CODES = [*range(0x00, 0x20), 0x7F, *range(0x80, 0xA0), 0x2028, 0x2029]
+TERMINAL_CONTROL_ESCAPES = {
+    code: f"\\x{code:02x}" if code <= 0xFF else f"\\u{code:04x}"
+    for code in OUTPUT_CONTROL_CODES
+    if chr(code) not in "\n\t"
+}
+
+
+def escape_terminal_controls(text: str) -> str:
+    """Show control characters from stored titles/lines as visible \\xNN / \\uNNNN text."""
+    return text.translate(TERMINAL_CONTROL_ESCAPES)
+
+
+# A value copied into text output (a title, a line, a source path, a message) stays on its
+# line: the newline is shown as an escape too, so every line boundary of str.splitlines()
+# is. Only grasp's own layout adds newlines.
+TEXT_VALUE_ESCAPES = {
+    code: f"\\x{code:02x}" if code <= 0xFF else f"\\u{code:04x}" for code in OUTPUT_CONTROL_CODES if chr(code) != "\t"
+}
+# Values that are text of several lines by design (grasp builds them line by line).
+TEXT_OUTPUT_MULTILINE_FIELDS = {"export-ai": {"text"}, "export-for-ai": {"text"}}
+
+
+def escape_text_value(text: str) -> str:
+    return text.translate(TEXT_VALUE_ESCAPES)
+
+
+def escape_text_values(value: Any, keep: frozenset[str] | set[str] = frozenset()) -> Any:
+    """Copy of a result with every string (keys too) passed through escape_text_value.
+
+    Top-level keys in ``keep`` are left as they are (escape_terminal_controls still applies
+    to the whole output)."""
+    if isinstance(value, str):
+        return escape_text_value(value)
+    if isinstance(value, dict):
+        return {
+            (escape_text_value(key) if isinstance(key, str) else key): (item if key in keep else escape_text_values(item))
+            for key, item in value.items()
+        }
+    if isinstance(value, list):
+        return [escape_text_values(item) for item in value]
+    if isinstance(value, tuple):
+        return tuple(escape_text_values(item) for item in value)
+    return value
+
+
+# json.dumps already writes C0 controls as \uXXXX, but with ensure_ascii=False it
+# writes DEL, C1 controls (e.g. U+009B CSI) and U+2028/U+2029 raw. They can only
+# occur inside JSON strings, so a \uXXXX escape decodes to the same value.
+JSON_RAW_CONTROL_ESCAPES = {code: f"\\u{code:04x}" for code in OUTPUT_CONTROL_CODES if code >= 0x7F}
+
+
+def json_text(value: Any) -> str:
+    """JSON for stdout/stderr: same value as json.dumps, without raw control characters."""
+    return json.dumps(value, ensure_ascii=False, indent=2).translate(JSON_RAW_CONTROL_ESCAPES)
 
 
 def emit_result(args: argparse.Namespace, result: Any) -> None:
     if args.json:
-        json.dump(result, sys.stdout, ensure_ascii=False, indent=2)
+        sys.stdout.write(json_text(result))
         sys.stdout.write("\n")
     else:
         aliases = LineIdAliases(enabled=not args.full_ids)
-        sys.stdout.write(format_result(args.command, result, aliases=aliases))
-        sys.stdout.write(format_idle_hydration_footer(result))
+        shown = escape_text_values(result, keep=TEXT_OUTPUT_MULTILINE_FIELDS.get(args.command, frozenset()))
+        sys.stdout.write(escape_terminal_controls(format_result(args.command, shown, aliases=aliases)))
+        sys.stdout.write(escape_terminal_controls(format_idle_hydration_footer(shown)))
 
 
 def emit_error_result(error: MarkdownCollisionError) -> None:
-    json.dump(
-        {
-            "error": str(error),
-            "diagnostic": error.to_diagnostic(),
-        },
-        sys.stderr,
-        ensure_ascii=False,
-        indent=2,
-    )
+    sys.stderr.write(json_text({"error": str(error), "diagnostic": error.to_diagnostic()}))
     sys.stderr.write("\n")
 
 
@@ -8100,7 +8267,7 @@ def emit_cli_error_result(error: GraspCliError) -> None:
     result: dict[str, Any] = {"error": str(error)}
     if error.diagnostic is not None:
         result["diagnostic"] = error.diagnostic
-    json.dump(result, sys.stderr, ensure_ascii=False, indent=2)
+    sys.stderr.write(json_text(result))
     sys.stderr.write("\n")
 
 
@@ -8355,6 +8522,12 @@ def related_result_empty(result: dict[str, Any]) -> bool:
 
 
 def run_command(store: SQLiteStore, args: argparse.Namespace) -> Any:
+    if args.command == "cards":
+        from .cards import run_cards
+        return run_cards(store, args)
+    if args.command == "images":
+        from .gyazo import run_images
+        return run_images(store, args)
     if args.command == "stats":
         return store.stats()
     if args.command == "read":
@@ -8717,7 +8890,8 @@ def run_command(store: SQLiteStore, args: argparse.Namespace) -> Any:
         )
         if args.output is not None:
             args.output.parent.mkdir(parents=True, exist_ok=True)
-            args.output.write_text(result["text"], encoding="utf-8")
+            # Same text as stdout: the file is meant to be read (and often cat) as is.
+            args.output.write_text(escape_terminal_controls(result["text"]), encoding="utf-8")
             result["output"] = str(args.output)
         return result
     if args.command == "export-markdown":
@@ -8774,6 +8948,7 @@ def run_command(store: SQLiteStore, args: argparse.Namespace) -> Any:
             batch_size=args.batch_size,
             dry_run=args.dry_run,
             full_reconcile=args.full_reconcile,
+            commit_every=args.commit_every,
         )
     if args.command == "refresh-page":
         return refresh_page_from_cosense(
@@ -8931,7 +9106,7 @@ def run_cross_project_acquire(
                 )
             )
 
-    summary = {
+    summary: dict[str, Any] = {
         "planned_projects": len(projects),
         "attempted_projects": 0,
         "succeeded_projects": 0,
@@ -9190,6 +9365,8 @@ def format_idle_hydration_footer(result: Any) -> str:
 
 def format_result(command: str, result: Any, aliases: LineIdAliases | None = None) -> str:
     aliases = aliases or LineIdAliases(enabled=False)
+    if command in {"images", "cards"}:
+        return json.dumps(result, ensure_ascii=False, indent=2) + "\n"
     if command == "import":
         return format_import(result)
     if command == "hydrate-markdown":
@@ -9258,6 +9435,8 @@ def format_result(command: str, result: Any, aliases: LineIdAliases | None = Non
         return format_import_log_records(result)
     if command in {"log-records", "history"}:
         return format_log_records(result)
+    if command == "stream":
+        return with_alias_legend(format_stream(result, aliases), aliases)
     if command == "activity":
         return format_activity(result)
     if command == "claim-page":
@@ -9535,6 +9714,38 @@ def format_log_records(result: dict[str, Any]) -> str:
             omitted = len(body_lines) - body_line_limit
             if omitted > 0:
                 parts.append(f"    ... {omitted} more lines\n")
+    return "".join(parts)
+
+
+def format_stream(result: dict[str, Any], aliases: LineIdAliases) -> str:
+    parts = [
+        "# Stream\n",
+        f"window: [{result['since_inclusive']}, {result['until_exclusive']}) Unix seconds\n",
+        f"pages: {len(result['pages'])}\n",
+    ]
+    if not result["projects"]:
+        parts.append("No Cosense projects are imported in this store.\n")
+    else:
+        parts.append("Source records (Unix seconds; current remote coverage is unverified):\n")
+        for project in result["projects"]:
+            source = project["source"]
+            detail = [f"local import {project['local_imported_at']}"]
+            if source["kind"] == "export":
+                detail.append(f"exported {source['exported_at'] if source['exported_at'] is not None else 'unknown'}")
+            elif source["kind"] == "hosted":
+                acquisition = source["acquisition"]
+                detail.append(
+                    f"acquisition {acquisition['acquired_at']} ({acquisition['coverage']})"
+                    if acquisition else "acquisition coverage unknown"
+                )
+            parts.append(f"- {project['name']} ({source['kind']}; {', '.join(detail)})\n")
+    for page in result["pages"]:
+        parts.append(f"\n- {page['project']} / {page['title']} ({len(page['lines'])}/{page['matching_lines']} matching lines)\n")
+        for line in page["lines"]:
+            line_id = aliases.format_line_id(line["local_line_id"])
+            parts.append(f"  - [{line['updated']}] {line_id} {line['text']}\n")
+    if result["more_pages"]:
+        parts.append("\nMore pages match. Use --limit to include them.\n")
     return "".join(parts)
 
 
@@ -11173,6 +11384,7 @@ def format_sync(result: dict[str, Any]) -> str:
         f"mode: {result.get('mode', 'recent')}\n",
         f"dry_run: {result['dry_run']}\n",
         f"sync_allowed: {result.get('sync_allowed', True)}\n",
+        f"complete: {result.get('complete', True)}\n",
         f"inspected: {result['inspected']}\n",
         f"manifest_count: {result.get('manifest_count')}\n",
         f"changed: {result['changed']}\n",
@@ -11181,6 +11393,14 @@ def format_sync(result: dict[str, Any]) -> str:
         f"renamed: {result.get('renamed', 0)}\n",
         f"deleted: {result.get('deleted', 0)}\n",
     ]
+    if result.get("sync_allowed", True):
+        if result.get("mode") == "full-reconcile":
+            parts.append("scope: full hosted page list, with body reads selected by metadata and rename checks\n")
+        else:
+            parts.append("scope: recent updates within the inspection limit, with remote deletions unchecked\n")
+    retries = result.get("retries")
+    if retries and retries.get("count"):
+        parts.append(f"retries: {retries['count']} (waited {retries.get('waited_seconds')}s)\n")
     diagnostic = result.get("diagnostic")
     if diagnostic:
         parts.append("\n## Diagnostic\n")

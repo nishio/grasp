@@ -117,6 +117,8 @@ v1 stable surface は read line。Markdown-backed `append-log` / `write-page` / 
 
 2026-07-02 implementation update: `claim-page` を preflight 前に置く通常 file-back route は `1.8.81` で実装済み。preflight の session uniqueness guard は、同じ session に既存 event があっても、それが未解放・未期限切れの `page_claim` だけなら正規 continuation として許可し、その claim 後の latest SQLite event_sequence を stamp baseline にする。`check_file_back_write_start.py` はその baseline から event_sequence が増えていないことを従来通り検査するため、claim 後・write 前の別 writer は止まる。temp dogfood と本 repo default store の両方で `activity` / `claim-page` / preflight / write-start / `write-page` / `append-log` / postwrite / `revert-plan --scope session` を direct Markdown patch なしで通した。残る P3 friction は、feature branch continuation で upstream が無い時に `--base HEAD` を明示する必要があること。
 
+2026-09-30 P3 dogfood finding（root cause 特定）: 上の「残る P3 friction＝`--base HEAD` を明示する必要」は upstream 未設定 feature branch 固有ではなく、`scripts/check_file_back_preflight.py` の `base_divergence_errors` が **ahead-only を diverged と区別しない**ことが根。`git log --left-right --cherry-pick {base}...HEAD` の出力が空でなければ一律 `branch differs from {base}` で停止するため、(a) upstream 無し feature branch（auto→origin/main、local commit が ahead）、(b) **未 push で local `main` が `origin/main` より ahead**（[log](log.md) の direct-patch fallback 2026-06 に複数例、`366fd62` / `1163d3e` ahead で停止）の両方で誤停止する。`1.8.41` の `--base auto`（upstream 優先）は base の *解決* を直したが、ahead-only の *判定* は未修正のまま。この concept file-back session（human-harness × grasp）でも1回目 commit 後の2回目 preflight が同因で停止し `--base HEAD` で回避、さらに本 finding 自体の file-back も upstream 無し branch の ahead-only 2 commits で default preflight が停止し `--base HEAD` を要した（live 再現）。修正候補: `base_divergence_errors` を left-right marker parse にし、`<`（base 側にあり HEAD に無い commit＝behind/diverged）が1つでもある時だけ fail、`>` のみ（ahead-only）は pass にする。これで (a)(b) 両方の `--base HEAD` / direct-patch fallback 摩擦が消え、真の diverged（rebase / force-push / 別 agent の base commit 取り込み）は従来通り止まる。`--skip-base-check` は残すが通常運用に要らなくなる。
+
 **リンクは1種類でない**（Cosense は両方を単一 `[X]` に束ねたのが hub 膨張の根、原理 [[come-from-declared-gather]]）。write/identity 層は2型を別 first-class object としてモデル化する:
 
 - **felt-sense link** — 行キー・sparse・per-occurrence・著者の retrieval 意図（edge）。下記 stable line-id 層に乗る。
@@ -157,6 +159,7 @@ v1 stable surface は read line。Markdown-backed `append-log` / `write-page` / 
   - 2026-07-01 follow-up で同 benchmark は `metric_summary` / `Cutover Metric Summary` を返すようになった。これは owner 閾値を決めるための worst-case evidence（compared scenario count、最小 surviving/completed throughput ratio、最大 p95 wait、最大 overlap、合計 lost、all strict green）を集約するだけで、Codex が threshold を提案・採用するものではない。
   - 2026-07-01 follow-up で `--require-cutover-thresholds` を追加し、その後 `--min-surviving-throughput-ratio` と `--max-p95-claim-wait-seconds` の**両方**を必須に修正した。cutover CI / ship gate でこの flag を使うと、owner threshold 未指定の run は correctness が green でも `thresholds_not_set`、片側だけ指定した run は `required_thresholds_missing` で exit 1 になる。これは閾値を選ぶ機能ではなく、「閾値未決のまま stable 扱いしない」ための guard。
   - **mode2 Markdown 直接編集 policy guard**: 2026-06-30 Codex follow-up で `scripts/check_mode2_markdown_readonly.py` を追加済み。guard は `export-markdown --check` の projection policy と `write-status --no-journal --strict` をまとめて見て、Markdown projection が SQLite authority から drift したら fail するだけで自動採用しない。意図的な direct-patch fallback / remote merge は `reconcile-markdown --dry-run` で blocker が無いことを見てから、fresh `GRASP_SESSION_ID` で明示 reconcile する。unsupported blocker は purpose-named merge surface が必要になるまで未実装のままにし、generic merge / queue は先に足さない。
+    - 2026-11-30 実例（PR #113 → #116）: file back の PR が後の merge で `wiki/log.md` と競合し、rebase で 2026-11-14 の項を日付順（11-20 の項の前）に置いて merge した。merge 後の `reconcile-markdown` は Markdown にあって SQLite events に無い log section を `log_append` として**末尾に**採用し log を正規化したため、log の順序だけが変わる差分が出て、それを入れる PR がもう 1 本要った。PR の log 競合は、その PR の項を**末尾に置いて**解く（reconcile 後の順序と一致させる）と後始末の PR が要らない。log を日付順に保つ reconcile にするかは未決（必要が繰り返し出たら）
 - journal JSONL event type contract は `grasp.journal` で固定済み（`1.7.9`）。`adopt-markdown` は `page_create` events を append する（`1.7.10`）。`append-log` は `log_append` events を append する。`section_append` は過去の `append-section` 由来 event type として replay/revert 互換に残すが、`1.8.70` 以降 public CLI では新規生成しない。`1.8.75` で soft claim 用に `page_claim` / `page_claim_release` を追加した。`revert-event` は `event_revert` を append する（`1.7.12`）。`replay-journal` は `page_create` / `page_update` / `page_rename` / append / revert events から Markdown projection を strict replay する（`1.7.13`-`1.7.20`）。`revert-event --dry-run` と `revert-plan` は `event_revert` を append しない read-only planning surface として実装済み。`revert-event --include-dependents` と `revert-events` は actual path で複数の SQLite `event_revert` rows を同じ transaction に書き、compatibility journal が有効な時は対応する複数の `event_revert` events を append する。未実装は log-batch / subject-log / log-page-subjects / content-subjects / same-page / explicit event-window / time-burst / session boundaries を使えない semantic multi-page work-unit inference。
 - **rename を跨ぐ stable page-id**（identity-without-name の consumer 側の本体）: AI は根拠をページ単位で引用するので write/rename で title が動くと過去セッションの引用が腐る。`read --json` が安定 page-id を返すこと自体が consumer 価値。read 出力 field は既済、stable identity 化が未済（[[ai-consumer-feedback-2026-06-23]] Tier 4 / [[why-not-scrapbox-clone]]）。
 
@@ -170,6 +173,10 @@ v1 stable surface は read line。Markdown-backed `append-log` / `write-page` / 
 - 向き（前景/後景）と無向グラフの両立: `related` / `path` は retrieval 用に無向へ畳むので、型付き構造リンクを入れても無向 projection を別に保つ二層が要る。
 - 型付けを著者宣言にするか AI ingest 時に自動推定するか（「最初は無印、重要になったら型」「型語彙を増やしすぎない」。整理を runtime/AI に逃がす方針なら型推定は AI 側に寄せる）。
 - 多重所属自体は既に持つ。デライトが足すのは遠近＝前景/後景の順序。edge 属性として持つか、`read` 出力でどう見せ分けるか。
+
+### 長い文書の範囲に向けたリンク（検討のみ、実装は未決）
+
+nishio の案（2026-12-08）。始まりの行〜終わりの行を、対象の本文に手を入れずに指す。行 ID だけでは、作り直したストアや Cosense の再 import で黙って別の行を指すので、張った時の本文の保存と照合が要る。検討と実装前に測ることは [[link-to-a-range]]。
 
 ### stable line identity
 
@@ -265,11 +272,11 @@ line-id のローカル別名（text で `P1:0`、`--json` / `--full-ids` で完
 
 ## Sync freshness
 
-`grasp sync` の basic recent upsert と `--full-reconcile` は実装済み（[[incremental-sync]]）。`1.8.82` で full manifest reconcile / hosted delete tombstone / rename detection / partial acquisition boundary、`1.14.0` で external hosted line-id persistence、`1.14.1` で exact URL `refresh-page` と page-vs-neighborhood freshness contract / single-writer subagent orchestration、`1.14.2` で Markdown-backed page の `read --refresh`（source file stat → 変更時のみ再 parse、`GRASP_READ_REFRESH=1` で default 化）は current facts に昇格済み。未実装:
+`grasp sync` の basic recent upsert と `--full-reconcile` は実装済み（[[incremental-sync]]）。`1.8.82` で full manifest reconcile / hosted delete tombstone / rename detection / partial acquisition boundary、`1.14.0` で external hosted line-id persistence、`1.14.1` で exact URL `refresh-page` と page-vs-neighborhood freshness contract / single-writer subagent orchestration、`1.14.2` で Markdown-backed page の `read --refresh`（source file stat → 変更時のみ再 parse、`GRASP_READ_REFRESH=1` で default 化）、`1.14.6` で sync の部分コミット（古い変更から順に `--commit-every` page ごとに upsert、retry を使い切ったら書けた分を残して `complete=false`）は current facts に昇格済み。未実装:
 
 - **hosted REST metadata enrichment**: `readPage` / `/api/pages/:project/:title` で得られる `commitId`、`links` / `projectLinks` / `icons`、`linked`、`pageRank`、`accessed`、`relatedPages` をどこまで store に保存するか決める。JSON export seed には無いので optional source-specific columns として扱う。stable `lines[].id` は `1.14.0`（schema v14）で `lines.external_line_id` として保存済み（[[grasp-v1-implemented]]）なので対象外。`commitId` は `refresh-page` の result（`remote.commit_id`）に出すだけで store には保存していない。
 - **authenticated delete / rename history enrichment**: 現行 `--full-reconcile` は manifest 差分から delete tombstone と same-id rename を扱う。認証済み path で `/api/deleted-pages/:project/:pageId`、`/api/stream/:project` の `page.delete` event、`/api/commits/:project/:pageId` の `TitleChange` を取り、tombstone / alias history を補強できるか検証する。
-- **last-sync cursor の運用精度**: pinned pages / updated ties / clock skew / partial failure の扱い。
+- **last-sync cursor の運用精度**: pinned pages / updated ties / clock skew の扱い。partial failure は `1.14.6` で古い変更から書く順序により続きから取れるようにした（[[grasp-v1-implemented]] の sync facts）。残: 恒久に読めない page が 1 件あると、recent sync はそこで毎回止まり、それより新しい変更を書けない（1.14.5 までは sync 全体が落ちていたので後退ではない）。2026-12-05 追記: 前回確かめた時点の記録（`verified_through`）は実装済みで、通常同期はその時点以下の、変わらずピン留めもされていない page まで降りる（[[grasp-v1-implemented]] の sync facts）。updated ties は残る: 時点と同じ秒の中で一覧取得後に編集され、同じ秒の変わらない page より下に並んだ page には届かない（`grasp/cosense_cli.py` の `changed_recent_metadata` に既知の限界として記載）。
 - **write/export 後の manifest mtime 追随**: `write-page` / `rename-page` / `export-markdown` は projection file を書いた後に manifest の hash/mtime を更新しないため、grasp 自身が書いた page への最初の `read --refresh` は `content_unchanged` 経路を一度通る（実害なし・2回目から stat fast path）。export 後に manifest を追随させれば初回から直行できる。
 - **read 以外への source 変更反映**: `search` / `backlinks` 等の全体系 command はソース変更を `import --markdown` 再実行でしか拾えない。idle-hydrate policy の流用で「コマンド後に N 秒だけ変更ファイルを再取り込み」が候補。
 
@@ -292,6 +299,7 @@ line-id のローカル別名（text で `P1:0`、`--json` / `--full-ids` で完
 未実装 / 残課題:
 
 - **connection-level transient の retry**: transient 5xx（HTTP 502 / 503 / 504）の retry は `1.14.3` で実装済み（current facts は [[grasp-v1-implemented]]、実測は [[cosense-fetch-rate-limit]] の `## Updates`）。残るのは connection-level transient（`socket hang up` / `ECONNRESET`）で、`classify_cosense_cli_failure` ではまだ `command-failed` 扱いになり retry されない。動機は 5xx と同じで、`acquire` は namespace 置換なので単発の取りこぼしを埋めるのに全 page 再取得が要る（2026-09-08 の 5.5k page 規模の外部 project で 503 により 35 page 喪失）。
+- **lock 負けによる fetch 済み全喪失**: `acquire` / `sync` は全候補を in-memory に fetch してから最後に1回の namespace-replace write transaction で store を置換するため、その write が他 writer との競合で busy_timeout（30s）を超えて `database is locked` で落ちると、数時間分の fetch が1件も残らない（2026-08-28 に 862p の外部 project で2回発生）。fix 候補: mutation path の write-retry / acquire 時のより長い busy_timeout / 別 store で fetch してから merge。実測と構造は [[sqlite-write-concurrency]] の Updates 2026-08-31。（2026-10-07 lint: concept 側にだけあり backlog に無かったギャップを転記）`1.14.6` で `sync` は `--commit-every` page ごとに書くので、lock 負けで失うのは最後の 1 塊まで。`acquire` は未対応のまま。
 - **direct public API fallback**: `cosense` binary / Node が無い環境でも public project は Scrapbox API（`curl .../api/pages/<project>` 等）で読める。auth が要る project では従来通り `cosense-cli` に戻す adapter。villagepump dogfood で `cosense` 不在により acquire 不可だったので、入れれば agent 実験の摩擦が下がる。副観測: `search/query?q=...` は 100 件固定で `skip` が効かず、網羅抽出には `pages?sort=title` の列挙が要る。
 - env 診断（`cosense` / `node` の shebang `env node` 失敗等）を seed discovery phase（`searchFullText` / `listPages`）へ拡張する。fetch phase は実装済み。
 - `cross-project-acquire` の実データ dogfood、project / target ranking の weighting 調整、取得後 summary（reciprocal refs / top internal links / cluster handoff）の richer 化。
@@ -321,6 +329,14 @@ Open Questions:
 - user-level Skill symlink と package install の統合。
 - Python 不可 agent 環境が現実化した場合の native binary 配布。
 
+## Updates: 2026-09-18 Local Gyazo cache
+
+[[gyazo-local-media]] implements URL enumeration, reuse, bounded downloads, provenance and retry statuses. Authenticated images, video, cache migration/eviction and automatic acquisition remain future work.
+
+## Updates: 2026-09-18 Page cards and image analysis
+
+[[page-cards-and-image-analysis]] implements paginated cards, project-qualified connections and VT snapshots. Separate-store federation, live dataset refresh and diagram similarity ranking remain future work.
+
 ## Updates: 2026-11-11 Monika との比較
 
 [[monika]]（川端薫、`KijitoraFinch/Monika` v0.1.0）の実装を読み、grasp の未決に効く所を整理した。実装方針の決定ではなく、次に判断する時の参照実装として置く。
@@ -329,3 +345,8 @@ Open Questions:
 - **typed / directional link**: contains / part_of を入れるなら、Monika の EXTENSIONS.md のように法則（同値関係・半順序、`incomparable` と失敗の区別）を契約に書き、`extension test` 相当の検査（反対称 ⇒ 循環禁止）を同時に持つ。
 - **non-semantic edge annotation**: Monika は注釈を Sidecar の自由 JSON に置き、Core は等値（重複検出）しか解釈しない。raw edge 不変・注釈は別テーブル・provenance は注釈 field、の形の参照例。
 - **Sync freshness の read 以外への反映**: Monika は Resource ごとに `observe`／`refreshed` を設定で宣言し、全操作に同じく効かせる。操作ごとのフラグを増やす代わりに source ごとの方針宣言にする案。
+
+## [2026-12-25 00:19] file-back | 2026-11-11 の [[monika]] の比較を main に入れた
+- 上の 11-11 の項は branch に置いたままだったもの。log は末尾に置く決まりに従い、日付順には並べていない
+- [[monika]] に Updates を足した: 2026-12-05 に上流の `check` が変わったことと、[[link-to-a-range]] との関係
+- direct Markdown patch fallback: この worktree に `.grasp/file-back.sqlite` が無いので Markdown を直接直した。primary の store で `reconcile-markdown --dry-run` → reconcile を行うこと

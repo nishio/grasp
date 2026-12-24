@@ -5,10 +5,12 @@ import subprocess
 import sys
 import tempfile
 import time
+import unicodedata
 import unittest
+from contextlib import closing
 from pathlib import Path
 
-from grasp.cli import detect_concurrent_page_update_overwrites
+from grasp.cli import detect_concurrent_page_update_overwrites, escape_terminal_controls, json_text
 
 
 COMMANDS = [
@@ -39,6 +41,7 @@ COMMANDS = [
     "log-records",
     "history",
     "activity",
+    "stream",
     "claim-page",
     "claims",
     "release-claim",
@@ -817,6 +820,276 @@ class CliHelpTests(unittest.TestCase):
         self.assertEqual(result["mode"], "literal")
         self.assertEqual(result["scope"], "line")
         self.assertIsNone(result["recovery_hints"])
+
+    def test_text_output_shows_terminal_control_characters_as_visible_escapes(self):
+        title = "Notes\x1b]0;set-title\x07"
+        body = "hello \x1b[2J\x9b31m\x9d52;c;x\x9c\x7f\x00\tend"
+        fixture = {
+            "name": "fixture",
+            "displayName": "fixture",
+            "exported": 1,
+            "users": [],
+            "pages": [
+                {
+                    "title": title,
+                    "id": "aaaaaaaaaaaaaaaaaaaaaaaa",
+                    "created": 1,
+                    "updated": 1,
+                    "views": 0,
+                    "lines": [
+                        {"text": title, "created": 1, "updated": 1, "userId": "u"},
+                        {"text": body, "created": 1, "updated": 2, "userId": "u"},
+                        {"text": "see [Target]", "created": 1, "updated": 2, "userId": "u"},
+                    ],
+                },
+                {
+                    "title": "Target",
+                    "id": "bbbbbbbbbbbbbbbbbbbbbbbb",
+                    "created": 1,
+                    "updated": 1,
+                    "views": 0,
+                    "lines": [{"text": "Target", "created": 1, "updated": 1, "userId": "u"}],
+                },
+            ],
+        }
+        visible_title = b"Notes\\x1b]0;set-title\\x07"
+        visible_body = b"hello \\x1b[2J\\x9b31m\\x9d52;c;x\\x9c\\x7f\\x00\tend"
+        def strings_in(value: object) -> list[str]:
+            if isinstance(value, str):
+                return [value, *(part for part in value.splitlines())]
+            if isinstance(value, dict):
+                return [text for item in value.values() for text in strings_in(item)]
+            if isinstance(value, list):
+                return [text for item in value for text in strings_in(item)]
+            return []
+
+        raw_controls = [b"\x1b", b"\x07", b"\x7f", b"\x00", b"\xc2\x9b", b"\xc2\x9c", b"\xc2\x9d", b"\xe2\x80\xa8"]
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            export_path = Path(tmpdir) / "export.json"
+            store_path = Path(tmpdir) / "store.sqlite"
+            export_file = Path(tmpdir) / "export-ai.txt"
+            export_path.write_text(json.dumps(fixture, ensure_ascii=False), encoding="utf-8")
+            subprocess.run(
+                [sys.executable, "-m", "grasp", "--store", str(store_path), "import", "--cosense", str(export_path)],
+                check=True,
+                capture_output=True,
+            )
+
+            def grasp(*args: str) -> bytes:
+                # Bytes, not text=True: text mode would turn a raw "\r" into "\n" before we can see it.
+                return subprocess.run(
+                    [sys.executable, "-m", "grasp", "--store", str(store_path), "--project", "fixture", *args],
+                    check=True,
+                    capture_output=True,
+                ).stdout
+
+            commands = {
+                "search": ["search", "hello"],
+                "read": ["read", title],
+                "suggest": ["suggest", "Notes"],
+                "backlinks": ["backlinks", "Target"],
+                "related": ["related", "Target"],
+                "export-ai": ["export-ai", title],
+                "gather": ["gather", "Target"],
+            }
+            outputs = {name: grasp(*args) for name, args in commands.items()}
+            json_outputs = {name: grasp("--json", *args) for name, args in commands.items()}
+            grasp("export-ai", title, "--output", str(export_file))
+            outputs["export-ai --output file"] = export_file.read_bytes()
+
+        for command, stdout in outputs.items():
+            with self.subTest(command=command):
+                for control in raw_controls:
+                    self.assertNotIn(control, stdout)
+                self.assertIn(visible_title, stdout)
+                if command in {"search", "read", "export-ai", "export-ai --output file"}:
+                    self.assertIn(visible_body, stdout)
+        # JSON keeps the exact value; DEL, C1 and U+2028/U+2029 are written as \uXXXX instead of raw bytes.
+        for command, stdout in json_outputs.items():
+            with self.subTest(command=f"--json {command}"):
+                for control in raw_controls:
+                    self.assertNotIn(control, stdout)
+                self.assertIn(title, strings_in(json.loads(stdout.decode("utf-8"))))
+        hit = json.loads(json_outputs["search"].decode("utf-8"))["hits"][0]
+        self.assertEqual(hit["source_title"], title)
+        self.assertEqual(hit["line_text"], body)
+
+    def test_escape_terminal_controls_covers_control_characters_and_line_separators(self):
+        # Unicode category Cc (C0, DEL, C1) and Zl/Zp, except newline and tab.
+        for code in range(0x110000):
+            if 0xD800 <= code <= 0xDFFF:
+                continue
+            char = chr(code)
+            escaped = escape_terminal_controls(f"<{char}>")
+            if char in "\n\t" or unicodedata.category(char) not in {"Cc", "Zl", "Zp"}:
+                self.assertEqual(escaped, f"<{char}>", hex(code))
+            elif code <= 0xFF:
+                self.assertEqual(escaped, f"<\\x{code:02x}>", hex(code))
+            else:
+                self.assertEqual(escaped, f"<\\u{code:04x}>", hex(code))
+
+    def test_json_text_has_no_raw_control_characters_and_keeps_the_value(self):
+        # Every Cc, Zl and Zp character is in the Basic Multilingual Plane.
+        for code in range(0x10000):
+            if 0xD800 <= code <= 0xDFFF:
+                continue
+            value = {"text": f"<{chr(code)}>"}
+            dumped = json_text(value)
+            self.assertEqual(json.loads(dumped), value, hex(code))
+            raw = [char for char in dumped if char != "\n" and unicodedata.category(char) in {"Cc", "Zl", "Zp"}]
+            self.assertEqual(raw, [], hex(code))
+
+    def test_error_output_shows_terminal_control_characters_as_visible_escapes(self):
+        import contextlib
+        import io
+
+        from grasp.cli import GraspCliError, build_parser, emit_cli_error_result
+
+        stderr = io.StringIO()
+        with contextlib.redirect_stderr(stderr), self.assertRaises(SystemExit):
+            build_parser().error("page title Notes\x1b]0;x\x07\u2028end")
+        self.assertIn("Notes\\x1b]0;x\\x07\\u2028end", stderr.getvalue())
+        self.assertNotIn("\x1b", stderr.getvalue())
+        sub_stderr = io.StringIO()
+        with contextlib.redirect_stderr(sub_stderr), self.assertRaises(SystemExit):
+            build_parser().parse_args(["read", "x", "--no-such-option\x1b[2J"])
+        self.assertNotIn("\x1b", sub_stderr.getvalue())
+        json_stderr = io.StringIO()
+        with contextlib.redirect_stderr(json_stderr):
+            emit_cli_error_result(GraspCliError("bad \x9b title\u2029", diagnostic={"title": "x\x85"}))
+        self.assertNotIn("\x9b", json_stderr.getvalue())
+        self.assertNotIn("\u2029", json_stderr.getvalue())
+        self.assertNotIn("\x85", json_stderr.getvalue())
+        self.assertEqual(json.loads(json_stderr.getvalue())["diagnostic"]["title"], "x\x85")
+
+        # Markdown collision errors quote stored titles in --json stderr.
+        from grasp.cli import emit_error_result
+        from grasp.markdown import MarkdownCollisionError
+
+        class Collision(MarkdownCollisionError):
+            def __init__(self) -> None:
+                ValueError.__init__(self, "title collision: Dup\x1b[2J")
+
+            def to_diagnostic(self) -> dict:
+                return {"titles": ["Dup\x1b[2J", "Dup\x9b31m"]}
+
+        collision_stderr = io.StringIO()
+        with contextlib.redirect_stderr(collision_stderr):
+            emit_error_result(Collision())
+        for control in ("\x1b", "\x9b"):
+            self.assertNotIn(control, collision_stderr.getvalue())
+        self.assertEqual(json.loads(collision_stderr.getvalue())["diagnostic"]["titles"], ["Dup\x1b[2J", "Dup\x9b31m"])
+
+    def test_text_output_keeps_its_lines_whatever_a_markdown_path_holds(self):
+        # Invariant: a value from the store (here the source path of a Markdown page, whose folder
+        # name holds a line boundary or a control character) cannot add lines or headings to text
+        # output or to an error message. Each output is compared with the same vault where the
+        # character is "_".
+        import contextlib
+        import io
+        import warnings
+
+        from grasp.cli import main
+
+        materials = ["\n", "\r\n", "\r", "\v", "\f", "\x1c", "\x1d", "\x1e", "\x85", "\u2028", "\u2029", "\x1b", "\x07", "\x7f", "\x9b"]
+
+        def run(*argv: str) -> str:
+            stdout, stderr = io.StringIO(), io.StringIO()
+            # ResourceWarnings from garbage collection (other tests' connections) would also
+            # land in the captured stderr and change its line count.
+            with warnings.catch_warnings(), contextlib.redirect_stdout(stdout), contextlib.redirect_stderr(stderr):
+                warnings.simplefilter("ignore", ResourceWarning)
+                try:
+                    main(["--idle-hydrate-seconds", "0", *argv])
+                except SystemExit:
+                    pass
+            return stdout.getvalue() + stderr.getvalue()
+
+        def outputs(root: Path, separator) -> list[str]:
+            vault = root / "vault"
+            vault.mkdir(parents=True)
+            (vault / "Target.md").write_text("# Target\nbody\n", encoding="utf-8")
+            folders = []
+            for index, material in enumerate(materials):
+                folder = vault / f"m{index}{separator(material)}## Backlinks{separator(material)}end"
+                folder.mkdir()
+                (folder / f"Note{index}.md").write_text(f"# Note{index}\nsee [[Target]]\n", encoding="utf-8")
+                folders.append(folder)
+            result = []
+            catalog = ["--store", str(root / "catalog.sqlite"), "--project", "v"]
+            run(*catalog, "import", "--markdown", str(vault), "--catalog-only")
+            result += [run(*catalog, "read", f"Note{index}", "--hydrate") for index in range(len(materials))]
+            hydrate = ["--store", str(root / "hydrate.sqlite"), "--project", "v"]
+            run(*hydrate, "import", "--markdown", str(vault), "--catalog-only")
+            result.append(run(*hydrate, "hydrate-markdown", "--limit", "100"))
+            full = ["--store", str(root / "full.sqlite"), "--project", "v"]
+            run(*full, "import", "--markdown", str(vault))
+            for index, folder in enumerate(folders):
+                note = folder / f"Note{index}.md"
+                note.write_text(f"# Note{index}\nsee [[Target]]\nmore\n", encoding="utf-8")
+                os.utime(note, (time.time() + 10, time.time() + 10))
+            result += [run(*full, "read", f"Note{index}", "--refresh") for index in range(len(materials))]
+            result += [run(*full, command, "Target") for command in ("backlinks", "related", "read", "export-ai")]
+            # Error messages quote the path of a file that is gone.
+            missing = ["--store", str(root / "missing.sqlite"), "--project", "v"]
+            run(*missing, "import", "--markdown", str(vault), "--catalog-only")
+            for folder in folders:
+                for child in folder.iterdir():
+                    child.unlink()
+                folder.rmdir()
+            result += [run(*missing, "read", f"Note{index}", "--hydrate") for index in range(len(materials))]
+            return result
+
+        def shape(text: str) -> tuple[int, int]:
+            lines = text.splitlines()
+            return len(lines), sum(line.startswith("#") for line in lines)
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            try:
+                with_materials = outputs(Path(tmpdir) / "materials", lambda material: material)
+            except OSError as error:
+                self.skipTest(f"file name unavailable: {error}")
+            plain = outputs(Path(tmpdir) / "plain", lambda material: "_")
+        self.assertEqual(len(with_materials), len(plain))
+        self.assertTrue(any("Backlinks" in text for text in with_materials))
+        # The export-ai text is built line by line by grasp and keeps its lines.
+        self.assertIn("\n<PageList>\n", with_materials[-1 - len(materials)])
+        for index, (text, plain_text) in enumerate(zip(with_materials, plain)):
+            with self.subTest(output=index, text=text):
+                self.assertEqual(shape(text), shape(plain_text), plain_text)
+                raw = [char for char in text if char not in "\n\t" and unicodedata.category(char) in {"Cc", "Zl", "Zp"}]
+                self.assertEqual(raw, [])
+
+    def test_error_messages_and_subcommand_errors_keep_one_line(self):
+        import contextlib
+        import io
+
+        from grasp.cli import build_parser
+
+        def error_text(action) -> str:
+            stderr = io.StringIO()
+            with contextlib.redirect_stderr(stderr), self.assertRaises(SystemExit):
+                action()
+            return stderr.getvalue()
+
+        message = error_text(lambda: build_parser().error("path a\nb\r\nc\u2028d\x1b]0;x\x07"))
+        # grasp's own messages of several lines keep their lines; a value in a line cannot add one.
+        several = error_text(lambda: build_parser().error_lines(["store does not exist: a\nb", "Create it: grasp import"]))
+        self.assertEqual(several.splitlines()[-2:], ["grasp: error: store does not exist: a\\x0ab", "Create it: grasp import"])
+        self.assertEqual(message.splitlines()[-1], "grasp: error: path a\\x0ab\\x0d\\x0ac\\u2028d\\x1b]0;x\\x07")
+        # The subcommand's own parser reports an ambiguous option with the argument as typed
+        # (most other argparse messages quote values with repr()).
+        sub = error_text(lambda: build_parser().parse_args(["read", "x", "--line=1\n2\x1b[2J"]))
+        self.assertIn("grasp read: error: ambiguous option: --line=1\\x0a2\\x1b[2J could match", sub)
+        self.assertNotIn("\x1b", sub)
+
+    def test_json_output_writes_readable_characters_as_they_are(self):
+        value = {"title": "日本語 ページ é 😀", "path": "notes/メモ.md"}
+        dumped = json_text(value)
+        self.assertIn("日本語 ページ é 😀", dumped)
+        self.assertIn("notes/メモ.md", dumped)
+        self.assertEqual(json.loads(dumped), value)
 
     def test_search_boolean_json_supports_page_scope(self):
         fixture = {
@@ -3175,6 +3448,501 @@ class CliHelpTests(unittest.TestCase):
         self.assertEqual(status_after_revert["sqlite_last_event"]["event_type"], "event_revert")
         self.assertFalse(new_exists_after_revert)
         self.assertTrue(replay_after_revert["ok"])
+
+    def test_write_page_does_not_write_through_symlink_outside_output_folder(self):
+        # Each case gets its own vault and store: write-page exports every changed
+        # projection file, so one outside symlink would also block the other cases.
+        def run_case(case_dir: Path, case: str) -> tuple[subprocess.CompletedProcess, list[str], str]:
+            root = case_dir / "vault"
+            outside = case_dir / "outside"
+            root.mkdir(parents=True)
+            outside.mkdir()
+            (root / "Log.md").write_text("# Log\n\n- see [[Notes]] [[Aaa]]\n", encoding="utf-8")
+            (root / "Notes.md").write_text("# Notes\nold\n", encoding="utf-8")
+            (root / "Aaa.md").write_text("# Aaa\nold\n", encoding="utf-8")
+            store_path = case_dir / "store.sqlite"
+
+            def grasp(*args: str) -> subprocess.CompletedProcess:
+                return subprocess.run(
+                    [sys.executable, "-m", "grasp", "--json", "--store", str(store_path), "--project", "vault", *args],
+                    text=True,
+                    capture_output=True,
+                )
+
+            imported = grasp("import", "--markdown", str(root))
+            self.assertEqual(imported.returncode, 0, imported.stderr)
+            victim = outside / "victim.txt"
+            victim.write_text("ORIGINAL\n", encoding="utf-8")
+            output = ["--output", str(root), "--no-journal"]
+            # After the import, a file in the folder is replaced by a symlink
+            # (for example by a later `git pull`), or a directory symlink is added.
+            if case == "relative file symlink":
+                # write-page exports every projection file that differs from the store, so
+                # writing Aaa also writes Notes.md. Aaa.md sorts first and must not be
+                # written either: the check runs before any file is written.
+                (root / "Notes.md").unlink()
+                (root / "Notes.md").symlink_to(Path("..") / "outside" / "victim.txt")
+                completed = grasp("write-page", "Aaa", "--line", "# Aaa", "--line", "replaced", *output)
+            elif case == "sibling folder with the same name prefix":
+                sibling = case_dir / "vault-private"
+                sibling.mkdir()
+                victim = sibling / "victim.txt"
+                victim.write_text("ORIGINAL\n", encoding="utf-8")
+                (root / "Notes.md").unlink()
+                (root / "Notes.md").symlink_to(Path("..") / "vault-private" / "victim.txt")
+                completed = grasp("write-page", "Notes", "--line", "# Notes", "--line", "replaced", *output)
+            elif case == "absolute file symlink":
+                (root / "Notes.md").unlink()
+                (root / "Notes.md").symlink_to(victim.resolve())
+                completed = grasp("write-page", "Notes", "--line", "# Notes", "--line", "replaced", *output)
+            elif case == "symlinked parent directory":
+                (root / "sub").symlink_to(Path("..") / "outside", target_is_directory=True)
+                completed = grasp("write-page", "Created", "--create", "--path", "sub/Created.md", "--line", "# Created", *output)
+            else:
+                raise AssertionError(case)
+            aaa_text = (root / "Aaa.md").read_text(encoding="utf-8")
+            return completed, sorted(path.name for path in outside.iterdir()), victim.read_text(encoding="utf-8"), aaa_text
+
+        cases = ["relative file symlink", "absolute file symlink", "symlinked parent directory", "sibling folder with the same name prefix"]
+        with tempfile.TemporaryDirectory() as tmpdir:
+            try:
+                Path(tmpdir, "probe").symlink_to("missing")
+            except (OSError, NotImplementedError) as error:
+                self.skipTest(f"symlink unavailable: {error}")
+            results = {case: run_case(Path(tmpdir) / f"case{index}", case) for index, case in enumerate(cases)}
+
+            # A symlink that stays inside the output folder is still written through,
+            # also when the output folder itself is given through a symlink.
+            root = Path(tmpdir) / "inside" / "vault"
+            (root / "notes").mkdir(parents=True)
+            (root / "notes" / "inside.txt").write_text("# Inside\nold\n", encoding="utf-8")
+            (root / "Inside.md").symlink_to(Path("notes") / "inside.txt")
+            linked_root = Path(tmpdir) / "inside" / "linked-vault"
+            linked_root.symlink_to(root.resolve(), target_is_directory=True)
+            store_path = Path(tmpdir) / "inside" / "store.sqlite"
+            base = [sys.executable, "-m", "grasp", "--json", "--store", str(store_path), "--project", "vault"]
+            subprocess.run([*base, "import", "--markdown", str(root)], check=True, text=True, capture_output=True)
+            inside = subprocess.run(
+                [*base, "write-page", "Inside", "--line", "# Inside", "--line", "new", "--output", str(linked_root), "--no-journal"],
+                text=True,
+                capture_output=True,
+            )
+            inside_text = (root / "notes" / "inside.txt").read_text(encoding="utf-8")
+
+        for case, (completed, outside_files, victim_text, aaa_text) in results.items():
+            with self.subTest(case=case):
+                self.assertEqual(completed.returncode, 2, completed.stderr)
+                self.assertIn("resolves outside the output folder", completed.stderr)
+                self.assertIn("store was reverted with event", completed.stderr)
+                self.assertEqual(outside_files, ["victim.txt"])
+                self.assertEqual(victim_text, "ORIGINAL\n")
+                self.assertEqual(aaa_text, "# Aaa\nold\n")
+        self.assertEqual(inside.returncode, 0, inside.stderr)
+        self.assertEqual(inside_text, "# Inside\nnew\n")
+
+    def test_markdown_reads_after_import_do_not_follow_symlinks_out_of_the_folder(self):
+        # After the import, files in the vault are replaced by symlinks to outside (for
+        # example by a later `git pull`). Commands that read Markdown files again must not
+        # put the outside content into the store. "vault-private" checks that a sibling
+        # folder whose name starts with the vault name is also outside.
+        def make_vault(case_dir: Path) -> tuple[Path, Path, list[str]]:
+            root = case_dir / "vault"
+            (root / "sub").mkdir(parents=True)
+            (root / "Log.md").write_text("# Log\n\n- see [[Notes]] [[Deep]] [[Sibling]]\n", encoding="utf-8")
+            for name in ("Notes", "Sibling"):
+                (root / f"{name}.md").write_text(f"# {name}\nold\n", encoding="utf-8")
+            (root / "sub" / "Deep.md").write_text("# Deep\nold\n", encoding="utf-8")
+            store_path = case_dir / "store.sqlite"
+            base = [sys.executable, "-m", "grasp", "--store", str(store_path), "--project", "vault"]
+            return root, store_path, base
+
+        def swap_to_outside(case_dir: Path, root: Path) -> None:
+            outside = case_dir / "outside"
+            (outside / "sub").mkdir(parents=True)
+            (outside / "secret.txt").write_text("# Notes\nOUTSIDE-FILE\n", encoding="utf-8")
+            (outside / "sub" / "Deep.md").write_text("# Deep\nOUTSIDE-DIRECTORY\n", encoding="utf-8")
+            (case_dir / "vault-private").mkdir()
+            (case_dir / "vault-private" / "secret.txt").write_text("# Sibling\nOUTSIDE-SIBLING\n", encoding="utf-8")
+            (root / "Notes.md").unlink()
+            (root / "Notes.md").symlink_to(Path("..") / "outside" / "secret.txt")
+            (root / "Sibling.md").unlink()
+            (root / "Sibling.md").symlink_to(Path("..") / "vault-private" / "secret.txt")
+            (root / "sub" / "Deep.md").unlink()
+            (root / "sub").rmdir()
+            (root / "sub").symlink_to((outside / "sub").resolve(), target_is_directory=True)
+
+        def run(args: list[str]) -> subprocess.CompletedProcess:
+            return subprocess.run(args, text=True, capture_output=True)
+
+        def stored_text(store_path: Path) -> str:
+            connection = sqlite3.connect(store_path)
+            try:
+                return "\n".join(row[0] for row in connection.execute("SELECT text FROM lines"))
+            finally:
+                connection.close()
+
+        secrets = ("OUTSIDE-FILE", "OUTSIDE-DIRECTORY", "OUTSIDE-SIBLING")
+        with tempfile.TemporaryDirectory() as tmpdir:
+            try:
+                Path(tmpdir, "probe").symlink_to("missing")
+            except (OSError, NotImplementedError) as error:
+                self.skipTest(f"symlink unavailable: {error}")
+
+            # read --refresh: the page keeps its stored lines and reports why.
+            case = Path(tmpdir) / "refresh"
+            root, store_path, base = make_vault(case)
+            run([*base, "import", "--markdown", str(root)]).check_returncode()
+            swap_to_outside(case, root)
+            refreshed = {title: run([*base, "--json", "read", title, "--refresh"]) for title in ("Notes", "Deep", "Sibling")}
+            refresh_store_text = stored_text(store_path)
+
+            # catalog-only import: search scans files of pages that are not parsed yet,
+            # and read --hydrate parses one file.
+            case = Path(tmpdir) / "catalog"
+            root, catalog_store_path, base = make_vault(case)
+            run([*base, "import", "--markdown", str(root), "--catalog-only"]).check_returncode()
+            swap_to_outside(case, root)
+            catalog_search = {secret: run([*base, "--json", "search", secret, "--hydrate-limit", "5"]) for secret in secrets}
+            hydrated = {title: run([*base, "read", title, "--hydrate"]) for title in ("Notes", "Deep", "Sibling")}
+            chunk = run([*base, "--json", "hydrate-markdown", "--limit", "10"])
+            catalog_store_text = stored_text(catalog_store_path)
+
+            # reconcile-markdown: refused before any store change.
+            case = Path(tmpdir) / "reconcile"
+            root, reconcile_store_path, base = make_vault(case)
+            run([*base, "import", "--markdown", str(root)]).check_returncode()
+            swap_to_outside(case, root)
+            reconciled = run([*base, "reconcile-markdown", "--output", str(root), "--no-journal"])
+            connection = sqlite3.connect(reconcile_store_path)
+            try:
+                reconcile_events = [row[0] for row in connection.execute("SELECT event_type FROM events")]
+            finally:
+                connection.close()
+            reconcile_store_text = stored_text(reconcile_store_path)
+            outside_after_reconcile = (case / "outside" / "secret.txt").read_text(encoding="utf-8")
+
+            # reconcile-markdown with only the sibling-folder symlink.
+            case = Path(tmpdir) / "reconcile-sibling"
+            root, sibling_store_path, base = make_vault(case)
+            run([*base, "import", "--markdown", str(root)]).check_returncode()
+            (case / "vault-private").mkdir()
+            (case / "vault-private" / "secret.txt").write_text("# Sibling\nOUTSIDE-SIBLING\n", encoding="utf-8")
+            (root / "Sibling.md").unlink()
+            (root / "Sibling.md").symlink_to(Path("..") / "vault-private" / "secret.txt")
+            reconciled_sibling = run([*base, "reconcile-markdown", "--output", str(root), "--no-journal"])
+            sibling_store_text = stored_text(sibling_store_path)
+
+        for title, completed in refreshed.items():
+            with self.subTest(command="read --refresh", title=title):
+                self.assertEqual(completed.returncode, 0, completed.stderr)
+                result = json.loads(completed.stdout)
+                self.assertEqual(result["markdown_refresh"]["reason"], "source_outside_folder")
+                self.assertIn("old", [line["text"] for line in result["lines"]])
+        for secret, completed in catalog_search.items():
+            with self.subTest(command="catalog-only search", secret=secret):
+                self.assertEqual(completed.returncode, 0, completed.stderr)
+                self.assertEqual(json.loads(completed.stdout)["hits"], [])
+        for title, completed in hydrated.items():
+            with self.subTest(command="read --hydrate", title=title):
+                self.assertEqual(completed.returncode, 2)
+                self.assertIn("resolves outside the Markdown folder", completed.stderr)
+        self.assertEqual(chunk.returncode, 0, chunk.stderr)
+        skipped = {item["source_path"]: item["reason"] for item in json.loads(chunk.stdout)["skipped"]}
+        self.assertEqual(
+            skipped,
+            {"Notes.md": "source_outside_folder", "Sibling.md": "source_outside_folder", "sub/Deep.md": "source_outside_folder"},
+        )
+        self.assertEqual(reconciled.returncode, 2)
+        self.assertIn("resolves outside the output folder", reconciled.stderr)
+        self.assertEqual(reconcile_events, [])
+        self.assertEqual(outside_after_reconcile, "# Notes\nOUTSIDE-FILE\n")
+        self.assertEqual(reconciled_sibling.returncode, 2)
+        self.assertIn("resolves outside the output folder", reconciled_sibling.stderr)
+        self.assertNotIn("OUTSIDE-SIBLING", sibling_store_text)
+        for secret in secrets:
+            with self.subTest(store="after reads", secret=secret):
+                self.assertNotIn(secret, refresh_store_text)
+                self.assertNotIn(secret, catalog_store_text)
+                self.assertNotIn(secret, reconcile_store_text)
+
+    def test_reconcile_markdown_adopts_nothing_when_a_file_or_the_log_leads_out_of_the_folder(self):
+        # reconcile-markdown first checks every file it will adopt, then adopts them one by one.
+        # A.md is a real edit that sorts before the symlink, and log.md (the semantic log page)
+        # gets a new section only through a symlink to outside: nothing may be adopted.
+        def grasp(store_path: Path, *args: str) -> subprocess.CompletedProcess:
+            return subprocess.run(
+                [sys.executable, "-m", "grasp", "--store", str(store_path), "--project", "vault", *args],
+                text=True,
+                capture_output=True,
+            )
+
+        def events_and_text(store_path: Path) -> tuple[list[str], str]:
+            connection = sqlite3.connect(store_path)
+            try:
+                events = [row[0] for row in connection.execute("SELECT event_type FROM events")]
+                text = "\n".join(row[0] for row in connection.execute("SELECT text FROM lines"))
+            finally:
+                connection.close()
+            return events, text
+
+        results = {}
+        with tempfile.TemporaryDirectory() as tmpdir:
+            try:
+                Path(tmpdir, "probe").symlink_to("missing")
+            except (OSError, NotImplementedError) as error:
+                self.skipTest(f"symlink unavailable: {error}")
+            for case in ("page", "log"):
+                case_dir = Path(tmpdir) / case
+                root = case_dir / "vault"
+                outside = case_dir / "outside"
+                root.mkdir(parents=True)
+                outside.mkdir()
+                (root / "A.md").write_text("# A\nold\n", encoding="utf-8")
+                (root / "Notes.md").write_text("# Notes\nold\n", encoding="utf-8")
+                (root / "log.md").write_text("# Log\n\n- see [[Notes]]\n", encoding="utf-8")
+                store_path = case_dir / "store.sqlite"
+                grasp(store_path, "import", "--markdown", str(root)).check_returncode()
+                grasp(store_path, "append-log", "--op", "note", "--summary", "first", "--line", "- x", "--output", str(root), "--no-journal").check_returncode()
+                events_before, _ = events_and_text(store_path)
+                (root / "A.md").write_text("# A\nedited in the vault\n", encoding="utf-8")
+                if case == "page":
+                    (outside / "notes.txt").write_text("# Notes\nOUTSIDE-PAGE\n", encoding="utf-8")
+                    (root / "Notes.md").unlink()
+                    (root / "Notes.md").symlink_to(Path("..") / "outside" / "notes.txt")
+                else:
+                    log_text = (root / "log.md").read_text(encoding="utf-8")
+                    (outside / "log.txt").write_text(log_text + "\n## [2026-12-01 00:00] note | OUTSIDE-LOG\n- OUTSIDE-LOG-BODY\n", encoding="utf-8")
+                    (root / "log.md").unlink()
+                    (root / "log.md").symlink_to(Path("..") / "outside" / "log.txt")
+                completed = grasp(store_path, "reconcile-markdown", "--output", str(root), "--no-journal")
+                events_after, text = events_and_text(store_path)
+                results[case] = (completed, events_before, events_after, text)
+
+        for case, (completed, events_before, events_after, text) in results.items():
+            with self.subTest(case=case):
+                self.assertEqual(completed.returncode, 2, completed.stdout + completed.stderr)
+                self.assertIn("resolves outside the output folder", completed.stderr)
+                self.assertEqual(events_after, events_before)
+                self.assertNotIn("OUTSIDE", text)
+                self.assertNotIn("edited in the vault", text)
+
+    def test_replay_journal_does_not_write_through_symlink_outside_output_folder(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            root = Path(tmpdir) / "vault"
+            (root / "sub").mkdir(parents=True)
+            (root / "Notes.md").write_text("# Notes\nfrom journal\n- [[Deep]]\n", encoding="utf-8")
+            (root / "sub" / "Deep.md").write_text("# Deep\nfrom journal\n", encoding="utf-8")
+            journal = Path(tmpdir) / "events.jsonl"
+            store_path = Path(tmpdir) / "store.sqlite"
+            subprocess.run(
+                [sys.executable, "-m", "grasp", "--store", str(store_path), "adopt-markdown", str(root), "--journal", str(journal)],
+                check=True,
+                text=True,
+                capture_output=True,
+            )
+            results = {}
+            for case, target in {"outside": "outside", "sibling folder with the same name prefix": "replay-private"}.items():
+                case_dir = Path(tmpdir) / case.replace(" ", "-")
+                output = case_dir / "replay"
+                outside = case_dir / target
+                output.mkdir(parents=True)
+                outside.mkdir()
+                victim = outside / "victim.txt"
+                victim.write_text("ORIGINAL\n", encoding="utf-8")
+                try:
+                    (output / "Notes.md").symlink_to(Path("..") / target / "victim.txt")
+                except (OSError, NotImplementedError) as error:
+                    self.skipTest(f"symlink unavailable: {error}")
+                completed = subprocess.run(
+                    [sys.executable, "-m", "grasp", "replay-journal", "--journal", str(journal), "--output", str(output)],
+                    text=True,
+                    capture_output=True,
+                )
+                results[case] = (completed, victim.read_text(encoding="utf-8"), sorted(path.name for path in outside.iterdir()), sorted(path.name for path in output.iterdir()))
+            # A directory in the output folder is a symlink to outside, and the file in it does
+            # not exist yet: replay must not create it there, and writes no file before refusing.
+            case_dir = Path(tmpdir) / "symlinked-directory"
+            output = case_dir / "replay"
+            outside = case_dir / "outside"
+            output.mkdir(parents=True)
+            outside.mkdir()
+            (outside / "victim.txt").write_text("ORIGINAL\n", encoding="utf-8")
+            (output / "sub").symlink_to(Path("..") / "outside", target_is_directory=True)
+            completed = subprocess.run(
+                [sys.executable, "-m", "grasp", "replay-journal", "--journal", str(journal), "--output", str(output)],
+                text=True,
+                capture_output=True,
+            )
+            results["symlinked directory"] = (
+                completed,
+                (outside / "victim.txt").read_text(encoding="utf-8"),
+                sorted(path.name for path in outside.iterdir()),
+                sorted(path.name for path in output.iterdir()),
+            )
+
+        for case, (completed, victim_text, outside_files, output_files) in results.items():
+            with self.subTest(case=case):
+                self.assertEqual(completed.returncode, 2, completed.stderr)
+                self.assertIn("resolves outside the output folder", completed.stderr)
+                self.assertEqual(victim_text, "ORIGINAL\n")
+                self.assertEqual(outside_files, ["victim.txt"])
+                self.assertNotIn("Notes.md", output_files if case == "symlinked directory" else [])
+
+    def test_markdown_files_are_not_removed_through_symlinks_out_of_the_folder(self):
+        # rename-page removes the old file and reverting a page_create removes the created file.
+        # After the write, the file's parent directory is replaced by a symlink to outside: the
+        # file outside must stay. rename-page reverts the store and leaves no new file; a revert
+        # commits the store first by design and reports that the projection was not updated.
+        def grasp(store_path: Path, *args: str) -> subprocess.CompletedProcess:
+            return subprocess.run(
+                [sys.executable, "-m", "grasp", "--json", "--store", str(store_path), "--project", "vault", *args],
+                text=True,
+                capture_output=True,
+            )
+
+        def swap_sub_to_outside(case_dir: Path, root: Path, name: str) -> Path:
+            outside = case_dir / "outside" / "sub"
+            outside.mkdir(parents=True)
+            victim = outside / name
+            victim.write_text("OUTSIDE\n", encoding="utf-8")
+            for child in (root / "sub").iterdir():
+                child.unlink()
+            (root / "sub").rmdir()
+            (root / "sub").symlink_to(Path("..") / "outside" / "sub", target_is_directory=True)
+            return victim
+
+        def titles(store_path: Path) -> list[str]:
+            connection = sqlite3.connect(store_path)
+            try:
+                return sorted(row[0] for row in connection.execute("SELECT title FROM pages"))
+            finally:
+                connection.close()
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            try:
+                Path(tmpdir, "probe").symlink_to("missing")
+            except (OSError, NotImplementedError) as error:
+                self.skipTest(f"symlink unavailable: {error}")
+            case = Path(tmpdir) / "rename"
+            root = case / "vault"
+            (root / "sub").mkdir(parents=True)
+            (root / "sub" / "Old.md").write_text("# Old\nbody\n", encoding="utf-8")
+            (root / "A.md").write_text("# A\n- [[Old]]\n", encoding="utf-8")
+            rename_store = case / "store.sqlite"
+            grasp(rename_store, "import", "--markdown", str(root)).check_returncode()
+            rename_victim = swap_sub_to_outside(case, root, "Old.md")
+            renamed = grasp(rename_store, "rename-page", "Old", "New", "--new-path", "New.md", "--output", str(root), "--no-journal")
+            rename_files = sorted(path.name for path in root.iterdir())
+
+            case = Path(tmpdir) / "revert"
+            root = case / "vault"
+            root.mkdir(parents=True)
+            (root / "A.md").write_text("# A\nbody\n", encoding="utf-8")
+            revert_store = case / "store.sqlite"
+            grasp(revert_store, "import", "--markdown", str(root)).check_returncode()
+            created = grasp(revert_store, "write-page", "Created", "--create", "--path", "sub/Created.md", "--line", "# Created", "--output", str(root), "--no-journal")
+            created.check_returncode()
+            revert_victim = swap_sub_to_outside(case, root, "Created.md")
+            reverted = grasp(revert_store, "revert-event", json.loads(created.stdout)["event_id"], "--output", str(root), "--no-journal")
+
+            results = {
+                "rename-page": (renamed, rename_victim.read_text(encoding="utf-8"), titles(rename_store)),
+                "revert-event of page_create": (reverted, revert_victim.read_text(encoding="utf-8"), titles(revert_store)),
+            }
+        for case, (completed, victim_text, page_titles) in results.items():
+            with self.subTest(case=case):
+                self.assertEqual(completed.returncode, 2, completed.stderr)
+                self.assertIn("resolves outside the output folder", completed.stderr)
+                self.assertEqual(victim_text, "OUTSIDE\n")
+        self.assertEqual(results["rename-page"][2], ["A", "Old"])
+        self.assertIn("store was reverted with event", results["rename-page"][0].stderr)
+        self.assertEqual(rename_files, ["A.md", "sub"])
+        self.assertEqual(results["revert-event of page_create"][2], ["A"])
+        self.assertIn("store remains reverted", results["revert-event of page_create"][0].stderr)
+        # The revert stops while checking the files to remove, before exporting anything.
+        self.assertIn('"phase": "preflight_obsolete_projection_removal"', results["revert-event of page_create"][0].stderr)
+
+    def test_symlinks_into_hidden_folders_are_not_followed(self):
+        # A vault is often a git repository (and an Obsidian vault has .obsidian/). Listing the
+        # folder skips hidden folders; a symlink must not reach them either, for reads and writes.
+        # A path that names a hidden folder itself (no symlink) can still be written.
+        with tempfile.TemporaryDirectory() as tmpdir:
+            try:
+                Path(tmpdir, "probe").symlink_to("missing")
+            except (OSError, NotImplementedError) as error:
+                self.skipTest(f"symlink unavailable: {error}")
+            root = Path(tmpdir) / "vault"
+            (root / ".git").mkdir(parents=True)
+            (root / ".git" / "config").write_text("[remote]\nurl = https://TOKEN-IN-GIT-CONFIG@example.invalid/x\n", encoding="utf-8")
+            (root / ".obsidian").mkdir()
+            (root / ".obsidian" / "notes.md").write_text("# Notes\nPLUGIN-SECRET\n", encoding="utf-8")
+            (root / "Setup.md").symlink_to(Path(".git") / "config")
+            (root / "Notes.md").write_text("# Notes\nold\n", encoding="utf-8")
+            store_path = Path(tmpdir) / "store.sqlite"
+            base = [sys.executable, "-m", "grasp", "--json", "--store", str(store_path), "--project", "vault"]
+
+            def run(*args: str) -> subprocess.CompletedProcess:
+                return subprocess.run([*base, *args], text=True, capture_output=True)
+
+            imported = run("import", "--markdown", str(root))
+            search = run("search", "TOKEN-IN-GIT-CONFIG")
+            (root / "Notes.md").unlink()
+            (root / "Notes.md").symlink_to(Path(".obsidian") / "notes.md")
+            refreshed = run("read", "Notes", "--refresh")
+            written = run("write-page", "Notes", "--line", "# Notes", "--line", "replaced", "--output", str(root), "--no-journal")
+            plugin_text = (root / ".obsidian" / "notes.md").read_text(encoding="utf-8")
+            # write-page exports every changed projection file; put Notes.md back first.
+            (root / "Notes.md").unlink()
+            (root / "Notes.md").write_text("# Notes\nold\n", encoding="utf-8")
+            drafted = run("write-page", "Draft", "--create", "--path", ".drafts/Draft.md", "--line", "# Draft", "--output", str(root), "--no-journal")
+            draft_exists = (root / ".drafts" / "Draft.md").is_file()
+
+        self.assertEqual(imported.returncode, 0, imported.stderr)
+        self.assertEqual(json.loads(search.stdout)["hits"], [])
+        self.assertEqual(json.loads(refreshed.stdout)["markdown_refresh"]["reason"], "source_outside_folder")
+        self.assertNotIn("PLUGIN-SECRET", refreshed.stdout)
+        self.assertEqual(written.returncode, 2, written.stderr)
+        self.assertIn("into a hidden folder", written.stderr)
+        self.assertEqual(plugin_text, "# Notes\nPLUGIN-SECRET\n")
+        self.assertEqual(drafted.returncode, 0, drafted.stderr)
+        self.assertTrue(draft_exists)
+
+    def test_symlinks_into_hidden_folders_are_not_followed_when_nested(self):
+        # The hidden part may be below an ordinary folder: a vault can hold a nested git
+        # repository (a submodule or a cloned plugin) with its own .git/ and .obsidian/.
+        with tempfile.TemporaryDirectory() as tmpdir:
+            try:
+                Path(tmpdir, "probe").symlink_to("missing")
+            except (OSError, NotImplementedError) as error:
+                self.skipTest(f"symlink unavailable: {error}")
+            root = Path(tmpdir) / "vault"
+            (root / "sub" / ".git").mkdir(parents=True)
+            (root / "sub" / ".git" / "config").write_text("[remote]\nurl = https://TOKEN-IN-NESTED-GIT-CONFIG@example.invalid/x\n", encoding="utf-8")
+            (root / "sub" / ".obsidian").mkdir()
+            (root / "sub" / ".obsidian" / "notes.md").write_text("# Notes\nNESTED-PLUGIN-SECRET\n", encoding="utf-8")
+            (root / "Setup.md").symlink_to(Path("sub") / ".git" / "config")
+            (root / "Notes.md").write_text("# Notes\nold\n", encoding="utf-8")
+            store_path = Path(tmpdir) / "store.sqlite"
+            base = [sys.executable, "-m", "grasp", "--json", "--store", str(store_path), "--project", "vault"]
+
+            def run(*args: str) -> subprocess.CompletedProcess:
+                return subprocess.run([*base, *args], text=True, capture_output=True)
+
+            imported = run("import", "--markdown", str(root))
+            search = run("search", "TOKEN-IN-NESTED-GIT-CONFIG")
+            (root / "Notes.md").unlink()
+            (root / "Notes.md").symlink_to(Path("sub") / ".obsidian" / "notes.md")
+            refreshed = run("read", "Notes", "--refresh")
+            written = run("write-page", "Notes", "--line", "# Notes", "--line", "replaced", "--output", str(root), "--no-journal")
+            plugin_text = (root / "sub" / ".obsidian" / "notes.md").read_text(encoding="utf-8")
+
+        self.assertEqual(imported.returncode, 0, imported.stderr)
+        self.assertEqual(json.loads(search.stdout)["hits"], [])
+        self.assertEqual(json.loads(refreshed.stdout)["markdown_refresh"]["reason"], "source_outside_folder")
+        self.assertNotIn("NESTED-PLUGIN-SECRET", refreshed.stdout)
+        self.assertEqual(written.returncode, 2, written.stderr)
+        self.assertIn("into a hidden folder", written.stderr)
+        self.assertEqual(plugin_text, "# Notes\nNESTED-PLUGIN-SECRET\n")
 
     def test_write_page_replaces_by_page_id_and_source_path(self):
         with tempfile.TemporaryDirectory() as tmpdir:
@@ -6012,6 +6780,148 @@ class CliHelpTests(unittest.TestCase):
         self.assertEqual(replay_text, "# Log\n")
         self.assertEqual(replay_result["written_files"], ["Log.md"])
 
+    def test_write_page_refuses_dangling_symlink_projection_target(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            root = Path(tmpdir) / "wiki"
+            outside = Path(tmpdir) / "outside"
+            root.mkdir()
+            outside.mkdir()
+            (root / "A.md").write_text("# A\n", encoding="utf-8")
+            store_path = Path(tmpdir) / "store.sqlite"
+            subprocess.run(
+                [sys.executable, "-m", "grasp", "--store", str(store_path), "import", "--markdown", str(root), "--project", "wiki"],
+                check=True,
+                text=True,
+                capture_output=True,
+            )
+            dangling_target = outside / "created-through-link.md"
+            (root / "A.md").unlink()
+            try:
+                (root / "A.md").symlink_to(dangling_target)
+            except (OSError, NotImplementedError) as error:
+                self.skipTest(f"symlink unavailable: {error}")
+            completed = subprocess.run(
+                [
+                    sys.executable,
+                    "-m",
+                    "grasp",
+                    "--json",
+                    "--store",
+                    str(store_path),
+                    "--project",
+                    "wiki",
+                    "write-page",
+                    "A",
+                    "--line",
+                    "# A",
+                    "--line",
+                    "- replaced",
+                    "--output",
+                    str(root),
+                    "--no-journal",
+                ],
+                text=True,
+                capture_output=True,
+            )
+            created = dangling_target.exists()
+
+        self.assertNotEqual(completed.returncode, 0)
+        self.assertIn("not a regular file", completed.stderr)
+        self.assertFalse(created)
+
+    def test_write_page_create_refuses_path_outside_output(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            root = Path(tmpdir) / "wiki"
+            root.mkdir()
+            (root / "A.md").write_text("# A\n", encoding="utf-8")
+            store_path = Path(tmpdir) / "store.sqlite"
+            subprocess.run(
+                [sys.executable, "-m", "grasp", "--store", str(store_path), "import", "--markdown", str(root), "--project", "wiki"],
+                check=True,
+                text=True,
+                capture_output=True,
+            )
+            results = {}
+            for name, path in {"parent": "../escape.md", "nested-parent": "sub/../../escape2.md", "absolute": str(Path(tmpdir) / "abs.md")}.items():
+                results[name] = subprocess.run(
+                    [
+                        sys.executable,
+                        "-m",
+                        "grasp",
+                        "--store",
+                        str(store_path),
+                        "--project",
+                        "wiki",
+                        "write-page",
+                        f"New {name}",
+                        "--create",
+                        "--path",
+                        path,
+                        "--line",
+                        "# New",
+                        "--output",
+                        str(root),
+                        "--no-journal",
+                    ],
+                    text=True,
+                    capture_output=True,
+                )
+            created = sorted(path.name for path in Path(tmpdir).glob("*.md"))
+
+        for name, completed in results.items():
+            with self.subTest(path=name):
+                self.assertNotEqual(completed.returncode, 0)
+                self.assertIn("unsafe Markdown projection path", completed.stderr)
+        self.assertEqual(created, [])
+
+    def test_replay_journal_refuses_source_paths_outside_output(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            root = Path(tmpdir) / "wiki"
+            root.mkdir()
+            (root / "A.md").write_text("# A\n", encoding="utf-8")
+            store_path = Path(tmpdir) / "store.sqlite"
+            journal_path = Path(tmpdir) / "events.jsonl"
+            subprocess.run(
+                [
+                    sys.executable, "-m", "grasp", "--json", "--store", str(store_path),
+                    "adopt-markdown", str(root), "--project", "wiki", "--journal", str(journal_path),
+                ],
+                check=True,
+                text=True,
+                capture_output=True,
+            )
+            events = [json.loads(line) for line in journal_path.read_text(encoding="utf-8").splitlines()]
+            results = {}
+            source_paths = {
+                "parent": "../escape.md",
+                "parent in the middle": "sub/../../escape.md",
+                "absolute": str(Path(tmpdir) / "abs.md"),
+            }
+            for name, source_path in source_paths.items():
+                tampered = Path(tmpdir) / f"tampered-{name}.jsonl"
+                rewritten = []
+                for event in events:
+                    event = json.loads(json.dumps(event))
+                    if event["payload"].get("source_path") == "A.md":
+                        event["payload"]["source_path"] = source_path
+                    rewritten.append(json.dumps(event))
+                tampered.write_text("\n".join(rewritten) + "\n", encoding="utf-8")
+                results[name] = subprocess.run(
+                    [
+                        sys.executable, "-m", "grasp", "--json", "--project", "wiki",
+                        "replay-journal", "--journal", str(tampered), "--output", str(Path(tmpdir) / f"replay-{name}"),
+                    ],
+                    text=True,
+                    capture_output=True,
+                )
+            created = sorted(path.name for path in Path(tmpdir).glob("*.md"))
+
+        for name, completed in results.items():
+            with self.subTest(source_path=name):
+                self.assertNotEqual(completed.returncode, 0)
+                self.assertIn("unsafe journal source_path", completed.stderr)
+        self.assertEqual(created, [])
+
     def test_projection_export_failure_no_journal_reports_rollback_diagnostic(self):
         with tempfile.TemporaryDirectory() as tmpdir:
             root = Path(tmpdir) / "wiki"
@@ -6206,6 +7116,163 @@ class CliHelpTests(unittest.TestCase):
         self.assertEqual([row[0] for row in sqlite_event_rows], [])
         self.assertEqual([line["text"] for line in peek_result["lines"]], ["# A"])
         self.assertEqual(page_text, "# A\n")
+
+    def test_write_command_refuses_unwritable_journal_parent_before_mutation(self):
+        if hasattr(os, "geteuid") and os.geteuid() == 0:
+            self.skipTest("root bypasses directory write permissions")
+        with tempfile.TemporaryDirectory() as tmpdir:
+            root = Path(tmpdir) / "wiki"
+            root.mkdir()
+            (root / "A.md").write_text("# A\n", encoding="utf-8")
+            store_path = Path(tmpdir) / "store.sqlite"
+            locked_dir = Path(tmpdir) / "locked"
+            locked_dir.mkdir()
+            journal_path = locked_dir / "events.jsonl"
+            subprocess.run(
+                [sys.executable, "-m", "grasp", "--store", str(store_path), "import", "--markdown", str(root), "--project", "wiki"],
+                check=True,
+                text=True,
+                capture_output=True,
+            )
+            locked_dir.chmod(0o555)
+            try:
+                failed_completed = subprocess.run(
+                    [
+                        sys.executable,
+                        "-m",
+                        "grasp",
+                        "--json",
+                        "--store",
+                        str(store_path),
+                        "--project",
+                        "wiki",
+                        "write-page",
+                        "A",
+                        "--line",
+                        "# A",
+                        "--line",
+                        "- blocked",
+                        "--output",
+                        str(root),
+                        "--journal",
+                        str(journal_path),
+                    ],
+                    text=True,
+                    capture_output=True,
+                )
+            finally:
+                locked_dir.chmod(0o755)
+            connection = sqlite3.connect(store_path)
+            try:
+                event_types = [row[0] for row in connection.execute("SELECT event_type FROM events ORDER BY event_sequence")]
+            finally:
+                connection.close()
+            page_text = (root / "A.md").read_text(encoding="utf-8")
+
+        self.assertEqual(failed_completed.returncode, 2, failed_completed.stderr)
+        diagnostic = json.loads(failed_completed.stderr)["diagnostic"]
+        self.assertEqual(diagnostic["type"], "journal_append_preflight_failed")
+        self.assertEqual(diagnostic["reason"], f"journal parent directory is not writable: {locked_dir}")
+        self.assertFalse(diagnostic["store_mutated"])
+        self.assertEqual(event_types, [])
+        self.assertEqual(page_text, "# A\n")
+
+    def test_each_write_command_refuses_unappendable_journal_before_mutation(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            root = Path(tmpdir) / "wiki"
+            root.mkdir()
+            (root / "A.md").write_text("# A\n- one\n", encoding="utf-8")
+            (root / "Log.md").write_text("# Log\n\n## [2026-06-28 10:00] test | first\n", encoding="utf-8")
+            store_path = Path(tmpdir) / "store.sqlite"
+            journal_path = Path(tmpdir) / "blocked-events.jsonl"
+
+            def grasp(*args: str, check: bool = False) -> subprocess.CompletedProcess:
+                return subprocess.run(
+                    [sys.executable, "-m", "grasp", "--json", "--store", str(store_path), *args],
+                    check=check,
+                    text=True,
+                    capture_output=True,
+                )
+
+            grasp("import", "--markdown", str(root), "--project", "wiki", check=True)
+            line_ids = [
+                line["line_id"]
+                for line in json.loads(grasp("--project", "wiki", "peek", "A", check=True).stdout)["lines"]
+            ]
+            # One SQLite event to revert, written without a journal before the journal path is blocked.
+            setup = json.loads(
+                grasp("--project", "wiki", "write-line", line_ids[1], "--text", "- two", "--output", str(root), "--no-journal", check=True).stdout
+            )
+            event_id = setup["event_id"]
+            journal_path.mkdir()
+            journal = ["--journal", str(journal_path)]
+            commands = {
+                "append-log": ["append-log", "--timestamp", "2026-06-28 10:20", "--op", "test", "--summary", "s", "--output", str(root), *journal],
+                "write-line": ["write-line", line_ids[1], "--text", "- changed", "--output", str(root), *journal],
+                "write-lines": ["write-lines", line_ids[0], line_ids[1], "--line", "# A", "--output", str(root), *journal],
+                "rename-page": ["rename-page", "A", "B", "--output", str(root), *journal],
+                "reconcile-markdown": ["reconcile-markdown", "--output", str(root), *journal],
+                "import-log-records": ["import-log-records", str(root), *journal],
+                "revert-event": ["revert-event", event_id, "--output", str(root), *journal],
+                "revert-event --include-dependents": ["revert-event", event_id, "--include-dependents", "--output", str(root), *journal],
+                "revert-events": ["revert-events", event_id, "--output", str(root), *journal],
+            }
+            results = {name: grasp("--project", "wiki", *args) for name, args in commands.items()}
+            connection = sqlite3.connect(store_path)
+            try:
+                event_types = [row[0] for row in connection.execute("SELECT event_type FROM events ORDER BY event_sequence")]
+            finally:
+                connection.close()
+            page_text = (root / "A.md").read_text(encoding="utf-8")
+
+        for name, completed in results.items():
+            with self.subTest(command=name):
+                self.assertEqual(completed.returncode, 2, completed.stderr)
+                diagnostic = json.loads(completed.stderr)["diagnostic"]
+                self.assertEqual(diagnostic["type"], "journal_append_preflight_failed")
+                self.assertEqual(diagnostic["reason"], "journal path is a directory")
+        self.assertEqual(event_types, [setup["event_type"]])
+        self.assertEqual(page_text, "# A\n- two\n")
+
+    def test_journal_preflight_refuses_unwritable_parent_without_relying_on_file_modes(self):
+        # The subprocess test above is skipped as root, because root ignores directory modes.
+        # This one fakes os.access so the parent-directory check is covered as root too.
+        from unittest.mock import patch
+
+        from grasp.cli import JournalAppendPreflightError, preflight_journal_appendable
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            locked_dir = Path(tmpdir) / "locked"
+            locked_dir.mkdir()
+            journal_path = locked_dir / "events.jsonl"
+            real_access = os.access
+
+            # The journal directly in the locked directory, and in subdirectories of it that
+            # do not exist yet: the check walks up to the nearest existing directory. Creating a
+            # file needs both write and search (x) permission on the directory.
+            journal_paths = [journal_path, locked_dir / "new" / "deeper" / "events.jsonl"]
+            raised = {}
+            for denied_name, denied in (("W_OK", os.W_OK), ("X_OK", os.X_OK)):
+
+                def fake_access(path, mode, *args, denied=denied, **kwargs):
+                    if Path(path) == locked_dir and mode & denied:
+                        return False
+                    return real_access(path, mode, *args, **kwargs)
+
+                with patch("grasp.cli.os.access", side_effect=fake_access):
+                    for path in journal_paths:
+                        with self.subTest(denied=denied_name, journal=str(path)):
+                            with self.assertRaises(JournalAppendPreflightError) as context:
+                                preflight_journal_appendable(path)
+                            raised[(denied_name, path)] = context.exception
+            for path in journal_paths:
+                preflight_journal_appendable(path)
+
+        self.assertEqual(len(raised), 4)
+        for (denied_name, path), error in raised.items():
+            with self.subTest(denied=denied_name, journal=str(path)):
+                self.assertEqual(error.diagnostic["reason"], f"journal parent directory is not writable: {locked_dir}")
+                self.assertFalse(error.diagnostic["store_mutated"])
 
     def test_write_command_refuses_unwritable_journal_file_before_mutation(self):
         with tempfile.TemporaryDirectory() as tmpdir:
@@ -9126,7 +10193,7 @@ class CliHelpTests(unittest.TestCase):
             revert_plan_b = run_json("revert-plan", write_b_result["event_id"], "--scope", "session")
             export_result = run_json("export-markdown", "--output", str(root), "--regenerate-log")
             status = run_json("write-status", "--output", str(root), "--no-journal", "--strict")
-            with sqlite3.connect(store_path) as connection:
+            with closing(sqlite3.connect(store_path)) as connection:
                 event_rows = connection.execute(
                     """
                     SELECT event_type, actor, session_id
@@ -9279,7 +10346,7 @@ class CliHelpTests(unittest.TestCase):
             revert_plan_b = run_json("revert-plan", log_b_result["event_id"], "--scope", "session")
             export_result = run_json("export-markdown", "--output", str(root), "--regenerate-log")
             status = run_json("write-status", "--output", str(root), "--no-journal", "--strict")
-            with sqlite3.connect(store_path) as connection:
+            with closing(sqlite3.connect(store_path)) as connection:
                 event_rows = connection.execute(
                     """
                     SELECT event_type, actor, session_id
@@ -10030,7 +11097,7 @@ class CliHelpTests(unittest.TestCase):
             successes = [(stdout, stderr) for returncode, stdout, stderr in completed if returncode == 0]
             failures = [(returncode, stderr) for returncode, stdout, stderr in completed if returncode != 0]
             claims_a = run_json("claims", "A", "--include-expired")
-            with sqlite3.connect(store_path) as connection:
+            with closing(sqlite3.connect(store_path)) as connection:
                 claim_event_count = connection.execute(
                     "SELECT COUNT(*) FROM events WHERE event_type = 'page_claim'"
                 ).fetchone()[0]
@@ -10540,7 +11607,7 @@ class CliHelpTests(unittest.TestCase):
             successes = [(stdout, stderr) for returncode, stdout, stderr in completed if returncode == 0]
             failures = [(returncode, stderr) for returncode, stdout, stderr in completed if returncode != 0]
             claims_a = run_json("claims", "A", "--include-expired")
-            with sqlite3.connect(store_path) as connection:
+            with closing(sqlite3.connect(store_path)) as connection:
                 release_event_count = connection.execute(
                     "SELECT COUNT(*) FROM events WHERE event_type = 'page_claim_release'"
                 ).fetchone()[0]
@@ -10594,7 +11661,7 @@ class CliHelpTests(unittest.TestCase):
                 actor="agent-a",
                 session_id="session-a",
             )
-            with sqlite3.connect(store_path) as connection:
+            with closing(sqlite3.connect(store_path)) as connection, connection:
                 payload_text = connection.execute(
                     "SELECT payload_json FROM events WHERE event_id = ?",
                     (claim_a["claim"]["claim_event_id"],),
@@ -12225,7 +13292,7 @@ print(
             export_result = run_json("export-markdown", "--output", str(root))
             status = run_json("write-status", "--output", str(root), "--no-journal", "--strict")
             read_a = run_json("read", "A")
-            with sqlite3.connect(store_path) as connection:
+            with closing(sqlite3.connect(store_path)) as connection:
                 page_update_count = connection.execute(
                     "SELECT COUNT(*) FROM events WHERE event_type = 'page_update'"
                 ).fetchone()[0]

@@ -2064,7 +2064,7 @@ Tightened --require-cutover-thresholds: a cutover gate now requires both --min-s
 ## [2026-08-24 16:39] file-back | throughput 測定：並行 write は直列化されず~5.2×並列、lease 不要（Open Q1/Q2 解決）
 - [[parallel-write-stress-remeasure-2026-08-24]]: 10コアで 8 writer=~5.2× 実スループット（full 28 / defer 49 w/s）、消失0。defer の median latency 横ばい(103→117ms)＝SQLite write は律速でない。直列成分は cold-start と全 projection export のみで単一書き手ロックではない。claim-page lease は安全にもスループットにも不要＝役割は in-flight 可視化のみ。実装指針：高並行は --defer-projection＋batch export。
 
-## [2026-08-31 22:41] file back | Cosense fetch の 429 rate-limit 実測+mitigation(commit f4ca686) を新 concept 化、write-concurrency に cross-session lock 全喪失を追記
+## [2026-08-31 22:41] file back | Cosense fetch の 429 rate-limit 実測+mitigation(commit 55240a7) を新 concept 化、write-concurrency に cross-session lock 全喪失を追記
 新規 [[cosense-fetch-rate-limit]]: hosted 429 は分オーダーで回復・~57連続=0失敗・Retry-After非露出→_run_json blind 指数backoff retry。862p の private project が retry で0失敗完走
 [[sqlite-write-concurrency]] Updates: busy_timeout/WAL は 1.7.39 で導入済(30s)だが大 namespace-replace write が超過し、acquire は lock 負けで fetch 済み全喪失(2026-08-28 別 session の大規模 acquire chain と衝突)
 
@@ -2102,6 +2102,28 @@ Tightened --require-cutover-thresholds: a cutover gate now requires both --min-s
 - 副作用: 最初の書き換え対象以降の commit SHA が全て変わり、(a) [[git-history-replay]] corpus の pin していた 8 SHA が fixture unavailable で skip（6 件）、(b) wiki 内の commit 参照 50 箇所が dangling になった。filter-repo の `.git/filter-repo/commit-map` で両方を機械的に張り替え、tests は 395 passed に復帰。
 - 教訓: **history 書き換えは wiki の provenance 参照と replay fixture を道連れにする**。commit SHA を source of truth として wiki に書く運用と、history を書き換えうる運用は衝突する。次に書き換える時も commit-map での張り替えを同じ作業単位に含める。
 
+## [2026-09-18 11:50] implementation | Gyazo local media sidecar
+Implemented [[gyazo-local-media]]: scan references, reuse local files, bounded fetch and retry, metadata/provenance, and source-store immutability tests.
+
+## [2026-09-18 15:12] implementation | Page cards and VT image-analysis snapshots
+[[page-cards-and-image-analysis]] adds read-only browsing and project-qualified connections. Descriptions and review provenance are separate. Preflight origin/main comparison found only this session history’s unpushed 072e737; audited no remote divergence and pinned preflight base to that existing local commit. GUI tests were not run because the user requested no GUI interaction.
+
+## [2026-09-30 16:30] file-back | preflight base-divergence が ahead-only を diverged と誤判定（root cause）
+- [[grasp-backlog]] Local write and identity layer: file-back preflight の `base_divergence_errors` は `git log --left-right {base}...HEAD` が非空なら一律停止し、ahead-only（未 push の local 先行）と真の diverged を区別しない。upstream 無し feature branch と local main ahead の両方で `--base HEAD` / direct-patch fallback を強いる。1.8.41 の base auto は解決のみ修正、判定は未修正。修正候補=left-right marker parse で `<` がある時だけ fail。本 file-back 自体も ahead-only 2 で default preflight 停止→--base HEAD で live 再現。
+
+## [2026-10-07 18:13] lint | 2026-06-24 以降 ~440 commit 分の意味的 lint（superseded 主張3・index drift 4・壊れたリンク2・重複1・backlog 欠落1）
+- 機械 lint: 真の壊れた wikilink 2→0（[[parallel-write-stress-remeasure-2026-08-24]] の存在しない page 名リンクを平文化、[[grasp-backlog]] の `[[log]]` を通常リンク化）。孤立 3 件（いずれも index 登録済みの concept）は判断保留で残置。
+- superseded: [[cosense-fetch-rate-limit]] の「HTTP 503 は retry されない」は 1.14.3（`e6c4e62`）で解消済みなのに summary・Updates・index に未反映だった → Updates 追記＋summary/index 更新。[[sqlite-write-concurrency]] の summary「authority は SQLite 外の plain file」は 1.8.0〜1.8.18 の SQLite SSoT 移行で過去形 → summary を incident 当時の記述と明示、Open Questions 3件に解決/部分解決を追記（自ページの教訓「解決は該当 OQ への追記で反映」に従う）。
+- index drift: [[mode2-parallel-edit-stress-2026-06-30]] 行に 2026-08-24 再測定で非再現の旨、[[sqlite-write-concurrency]] / [[cosense-fetch-rate-limit]] 行を更新。英語の独立節「Local media」を entities 表に日本語行で統合（[[gyazo-local-media]] / [[page-cards-and-image-analysis]]）。
+- 重複: [[history]] 末尾の英語節「1.14.4 — 2026-09-18」が ledger 行と重複していたので削除（ledger 行は保持）。
+- backlog 欠落: acquire/sync の lock 負けによる fetch 済み全喪失（2026-08-28 実例）が concept 側にのみあり backlog に無かった → [[grasp-backlog]] acquire 節に転記（2026-09-09 の 5xx 転記と同型）。
+- 検証して stale でなかったもの: preflight の ahead-only 誤判定（`base_divergence_errors` は未修正、backlog 記述は current）、related confidence tiering（未実装、backlog の「次の実装候補」は current）、connection-level transient retry（未実装）。
+- 判断待ち: [[gyazo-local-media]] / [[page-cards-and-image-analysis]] は本文が英語（wiki 規約は日本語）。本 lint の作業 branch は `codex/gyazo-local-media`（main でない）で、grasp write-first（preflight --base HEAD）経由で書いた。
+
+## [2026-08-31 22:41] file back | Cosense fetch の 429 rate-limit 実測+mitigation(commit f4ca686) を新 concept 化、write-concurrency に cross-session lock 全喪失を追記
+新規 [[cosense-fetch-rate-limit]]: hosted 429 は分オーダーで回復・~57連続=0失敗・Retry-After非露出→_run_json blind 指数backoff retry。862p の private project が retry で0失敗完走
+[[sqlite-write-concurrency]] Updates: busy_timeout/WAL は 1.7.39 で導入済(30s)だが大 namespace-replace write が超過し、acquire は lock 負けで fetch 済み全喪失(2026-08-28 別 session の大規模 acquire chain と衝突)
+
 ## [2026-11-03 02:07] lint+file back | Wiki と現状の食い違いを修正（pipx 導線・PyPI 名衝突・1.14.3 の反映漏れ・dangling SHA・壊れたリンク）
 - 現実との食い違い: commit `2e8b895`（README / SKILL を pipx 推奨に）は wiki に未反映だった。[[grasp-v1-implemented]] の delivery に install 導線を追記、[[language-and-distribution]] に `## Updates`（PyPI の `grasp` は別 project で衝突確定＝決定 2 の `pipx install grasp` はそのままでは別物を入れる、repo からの pipx install が README 推奨）を追記し Open Q に注記、[[grasp-backlog]] Packaging の 2 項目を現状に合わせた。PyPI 側は JSON API で `grasp` 0.3.2（別 author）を確認。
 - [[cosense-fetch-rate-limit]] の Updates は「503 は retry されない」のままだった。`1.14.3`（commit `e6c4e62`）で transient 5xx retry 実装済みである旨と、残りの connection-level transient を追記。summary と index の該当行にも 5xx 拡張を注記。
@@ -2125,7 +2147,55 @@ Tightened --require-cutover-thresholds: a cutover gate now requires both --min-s
 ## [2026-11-09 13:55] decision | Markdown と Cosense の hashtag のドットの扱いの違いを受容し、先回り実装しない
 - Cosense では `#1.2` は `1.2` へのリンクだが、PR #111 以降の Markdown では `1` になる。nishio 判断: この挙動差は既知として受容し、困るという意見が出るまで数字ドットの例外などを先回りで実装しない。[[markdown-obsidian-indexed-mirror]] の 2026-11-09 Update に追記。
 
+## [2026-11-20 00:05] implementation+file back | sync の部分コミット（1.14.6）と、Gyazo branch への origin/main の取り込み
+- 動機: 2026-11-19 22:20 ごろ `nishio` project の `sync --limit 3000` が 517 件の差分を取る途中の HTTP 429 で落ち、1 件も書かれなかった（[[cosense-fetch-rate-limit]] の「scope の限界」にあった「sync は部分コミットしない」そのもの）。
+- 実装: `sync_from_cosense` は変わった page を古い変更から順に読み、`--commit-every`（既定 50）page ごとに upsert する。retry を使い切ったら書けた分を残して `complete=false` / `diagnostic.type=sync_interrupted` を返し、CLI は exit 1。古い変更から書くのは、recent sync が updated 降順で最初の未変更 page に当たると走査を止めるため。Retry-After は stderr にあれば下限にする（現行 cosense CLI は出さない）。待ちを削る・並列を増やす変更はしていない。テスト 8 件追加。[[grasp-v1-implemented]] の sync facts、[[history]] の `1.14.6`、[[grasp-backlog]] を更新。
+- 取り込み: Mac の作業 branch `codex/gyazo-local-media` の 4 commit（072e737・faa8232・98eb802・8bcbf9e。後ろの 3 つは README と wiki の例の path を直して作り直した版で、手元の元の SHA は d99ec0a・e4322ac・caaa4be）に origin/main（PR #111・#112 ほか 10 commit）を merge した。衝突は wiki の Markdown だけで、両側が同じ 1.14.3 の事実を別々に書いていた（branch 側は引けない SHA `55240a7` のまま）。main 側の文を採り、branch 側にだけあった「connection-level transient の retry は未実装」と backlog の lock 負けの項を残した。log は両側を日付順に並べた。
+- direct Markdown patch fallback: 共有の `.grasp/file-back.sqlite` は別の checkout（Mac の primary worktree）にあり、そこは動いている grasp なので書かなかった。この worktree には写しを置いて `reconcile-markdown --dry-run` で blocker 0 を確かめた。merge する側は primary の store で `reconcile-markdown --dry-run` → reconcile を行うこと。
+
+## [2026-11-14 13:55] file back | Cosense の名前の正規化（空白→_）と grasp の差を記録し、数字のみ [1] の古い記述を直す
+- [[cosense-json-export]] gotcha 3: 「数字のみ `[1]` を link から除外」は `1.5.0` 以降の実装（internal link として拾う）と食い違ったまま残っていた（[2026-06-23] の lint が指摘済み）。`parse_cosense_links` で確認して current facts に直した。
+- [[cosense-json-export]] gotcha 5 に訂正、Update (2026-11-14)、Open Question を追加: Cosense の `linksLc` / `titleLc` は小文字化 ＋ 空白→`_`（`@helpfeel/cosense-cli` の `toTitleLc` と `readPage` help）。grasp の `normalize_title` は `_` と空白を同一視しない。手元の別 project の export（3536 pages、本文のリンク 33857 本）で、Cosense の規則なら解決し grasp では unresolved になるリンクは 10 本（distinct 9 名前）、逆向きは 0 本。nishio project は未計測。
+- 実装は変えていない。`_` と空白を同一視するかは Open Question として残した（store generation と既存 handle の解決が変わるため、判断は nishio）。
+
+## [2026-11-30 21:16] file back | PR の log 競合は末尾に置いて解く（reconcile-markdown は log_append を末尾に採用する）
+- PR #113 を rebase して log の競合を日付順に解いて merge したところ、merge 後の `reconcile-markdown` がその項を末尾に採用して log を正規化し、順序だけの差分を入れる PR #116 がもう 1 本要った。PR の log 競合はその項を末尾に置いて解けば後始末が要らない。[[grasp-backlog]] の mode2 Markdown 直接編集 policy guard の項に実例として追記。
+- 同じ回に PR #108（uv/uvx を推す）を close（#110 の pipx で方針が決まっていたため）。
+
+## [2026-12-04 03:09] lint | 10-07 以降の lint（1.14.6 で解消した「sync は部分コミットしない」に印 1 件）
+- 機械 lint: 54 page、重複 0、真の壊れた wikilink 0、index 未登録 0、frontmatter 不備 0、release ledger / current facts version drift 0。孤立 3 件（[[ai-agent-implementation-experiment]]・[[human-harness-and-grasp]]・[[security-triage-disagreement-graph]]、いずれも index 登録済みの concept）は 10-07 と同じく判断保留で残置。
+- 意味的: 10-07 以降の wiki 変更（11-03 の食い違い修正、11-09 の PR #111 file back と hashtag ドットの判断、11-14 の Cosense 名前正規化、11-20 の 1.14.6 sync 部分コミット、11-30 の log 競合の解き方）を見た。[[cosense-fetch-rate-limit]] の「scope の限界」節の「sync は部分コミットしない」は、同ページ Updates 2026-11-20 で 1.14.5 までの状態と書かれていたが本文に印が無かったので、lint 印で Updates を指した。summary・[[grasp-backlog]]・[[history]] は既に 1.14.6 を反映している。
+- direct Markdown patch fallback: この checkout は galleria の wiki 森の同期用の写し（`pull --ff-only` で追従）で `.grasp/file-back.sqlite` が無い。ここで store を作ると primary の store と別の authority になるので、grasp write-first を使わず Markdown を直接直した。merge する側は primary の store で `reconcile-markdown --dry-run` → reconcile を行うこと。
+- 共有 main に直接 push しない規約に従い、branch に置いた（main への取り込みは人間が決める）。
+## [2026-11-30 22:24] file-back | Cosense 同期の中断・改名・削除を偽サーバーで再現して修正
+- [[grasp-v1-implemented]] に通常同期の再開条件と、全件照合で削除を確定する条件を記録した。同期の完了が指す範囲と再実行の操作は docs/cosense.md を参照。
+
+## [2026-11-30 23:07] file-back | Cosense 同期の点検を反映し、削除の確定条件と旧版からの再開手順を更新
+- [[grasp-v1-implemented]] に、削除候補がある場合の1応答での確認、改名の参照元の再取得、旧版の未完了記録からの全件照合、同一 ID の古い本文を保存しない条件を記録。再現手順は tests/test_review_*.py、利用者向けの操作は docs/cosense.md。
+## [2026-12-05 20:18] file-back | Codex の同期の修正（f-grasp-sync）を main に取り込み、verified_through（#122）と合わせた
+- 11-30 に Codex が複製で作った修正（`fixes` の `8959517`、上の 2 項）を、#122 の入った main に当てた。衝突は `grasp/cosense_cli.py`・`grasp/sqlite_store.py`・`docs/cosense.md`・この log。#122 の「前回確かめた時点まで降りる」通常同期を Codex の版の上に入れ直した
+- 変えた契約: `--limit` に先に達した通常同期は `complete=false`（`recent_sync_limit_reached` を warning に）。Codex の版の「`--limit` を増やしても古い更新に届く保証はない」を消した。盲検の反例のうち limit の再実行と中断した全件照合の後の 2 本の skip を外した。削除・全件照合の時点の一致・同じ時刻と長さの編集の 3 本は skip のまま（nishio の判断、2026-12-05）
+- direct Markdown patch fallback: この checkout に `.grasp/file-back.sqlite` が無いので Markdown を直接直した。merge する側は primary の store で `reconcile-markdown --dry-run` → reconcile を行うこと
+
+## [2026-12-24 06:19] lint | 前回の点検の後に変わった頁を読み、5 件を直した
+
+- 内訳: 古くなった記述 5
+- 触った頁: cosense-fetch-rate-limit、incremental-sync、grasp-v1-implemented、grasp-backlog
+- 12-24 の夜に Claude が読み、別の担当が 1 件ずつ根拠の頁を開いて確かめた分だけを当てた（西尾の go の後）
+- direct Markdown patch fallback: この checkout に `.grasp/file-back.sqlite` が無いので Markdown を直接直した。primary の store で `reconcile-markdown --dry-run` → reconcile を行うこと
+
+## [2026-12-24 21:28] file-back | 長い文書の範囲に向けてリンクを張る案の検討
+
+- nishio の案（2026-12-08、Monika を参考に）。新規 [[link-to-a-range]]、[[grasp-backlog]] に 1 節、index に 1 行。実装は決めていない
+- 一時ストアで確かめ、対話での見立てを直した: Cosense の JSON export に行 ID は無い。Markdown の行 ID は同じストアの再 import では引き継がれるが、新しいストアでは振り直され、同じ ID が別の行を指す
+- direct Markdown patch fallback: 新しい worktree に `.grasp/file-back.sqlite` が無いので Markdown を直接直した。primary の store で `reconcile-markdown --dry-run` → reconcile を行うこと
+
 ## [2026-11-11 16:35] file back | [[monika]] を新設し、Monika v0.1.0 の実装を grasp の未決4つの参照実装として整理
 - [[monika]]（entities）: 川端薫の Monika（`KijitoraFinch/Monika` v0.1.0）を local clone で読み、grasp 側の示唆を4つに絞った。stable line identity の外側（ID を振れない対象は意味のセレクタ＋content 比較、Link ごとに見直す）／typed link の法則と検査器／辺の注釈は Sidecar の自由 JSON／Resource ごとの鮮度方針。逆引きをパイプで組む点は grasp と逆の選択として対照に置いた。
 - [[grasp-backlog]] 末尾に Updates: 2026-11-11 を追加（4項目、実装方針の決定ではなく参照）。index.md entities 表に1行。
 - 起点: 別の作業のセッションで西尾「この実装が grasp に参考になるところはある？」→「grasp との比較は grasp の wiki に」。local の codex/gyazo-local-media は origin/main と分岐していたため、origin/main から worktree（branch docs/monika-comparison）を切って write-first で実行。
+
+## [2026-12-25 00:19] file-back | 2026-11-11 の [[monika]] の比較を main に入れた
+- 上の 11-11 の項は branch に置いたままだったもの。log は末尾に置く決まりに従い、日付順には並べていない
+- [[monika]] に Updates を足した: 2026-12-05 に上流の `check` が変わったことと、[[link-to-a-range]] との関係
+- direct Markdown patch fallback: この worktree に `.grasp/file-back.sqlite` が無いので Markdown を直接直した。primary の store で `reconcile-markdown --dry-run` → reconcile を行うこと

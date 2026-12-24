@@ -121,6 +121,31 @@ grasp --project my-wiki backlinks "Some Concept"
 The default store is `~/.grasp/grasp.sqlite`. A single store can hold multiple
 project namespaces; choose one with `--project`.
 
+### Review recent Cosense edits
+
+```bash
+grasp stream --since 2026-01-01T00:00:00Z \
+  --project sample-notes --project sample-lab --json
+```
+
+The window includes `--since` and ends before `--until` (now by default).
+Pages are ranked by their latest matching edit. If a page has more matching
+lines than `--lines-per-page`, the newest lines are selected and then shown in
+page order. Use `--limit` to bound pages. A command-local `--project` can be
+repeated and takes precedence over global `--project` and `GRASP_PROJECT`.
+With neither selector, the command reads all local Cosense projects.
+
+The command reads the locally stored versions of lines and does not run sync
+or record a reading checkpoint. A line timestamp orders that local view,
+which may include local edits. It includes distinct local and source line IDs
+when available. Stores with schema 13 can be read without rebuilding and have
+no external line IDs. Project names are local aliases. Each project reports its
+local import time and the source evidence available in the store. An export can
+have an export timestamp. A hosted acquisition can record its acquisition time
+and whether the initial page collection was partial or full-list. Neither time
+verifies the current remote coverage. SQLite may maintain its usual WAL sidecar
+files while opening the read-only store.
+
 ## Use It Through an Agent
 
 Humans can run the CLI directly, but the intended use is to give the CLI to an
@@ -176,3 +201,36 @@ and [docs/cosense.md](docs/cosense.md). The authority-mode guide is in
 ## License
 
 MIT
+
+## Local Gyazo images
+
+```sh
+grasp --store library.sqlite --project notes images scan
+grasp --store library.sqlite --project notes images fetch --reuse-dir ./saved-images --local-only
+grasp --store library.sqlite --project notes images fetch --limit 20 --timeout 4
+grasp --store library.sqlite --project notes images list --page-id PAGE_ID
+grasp --store library.sqlite --project notes images fetch --retry-failed --limit 20
+```
+
+Source notes stay unchanged. Images and reference/status metadata live in
+`library.sqlite.assets/`; retain this directory for offline use. Scanning only
+covers locally materialized pages. Failed downloads are recorded and can be
+retried; saved images are reused. Local reuse accepts exact Gyazo-ID filenames
+and records provenance, without promising original resolution. Authenticated
+images and video are not supported. See [media contract](wiki/entities/gyazo-local-media.md).
+
+### Page cards and diagram analysis
+
+```sh
+grasp --store library.sqlite images scan
+grasp --store library.sqlite cards --saved-only --limit 40
+grasp --store library.sqlite --project notes cards --page-id PAGE_ID
+grasp --store library.sqlite images import-vt --vt-dir /path/to/vt-data
+grasp --store library.sqlite cards --query mediator
+```
+
+Cards preserve project identity and return cached-image previews. Connection context
+separates explicit links, shared-image references and same-title suggestions. VT's
+existing catalog/description and optional historical-index JSON snapshots are read
+without modification; AI descriptions and review provenance remain separate. See
+[the contract and supported formats](wiki/entities/page-cards-and-image-analysis.md).

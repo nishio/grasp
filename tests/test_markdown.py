@@ -527,6 +527,55 @@ class MarkdownImportTests(unittest.TestCase):
             finally:
                 store.close()
 
+    def test_import_markdown_folder_skips_symlinks_that_resolve_outside_the_folder(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            root = Path(tmpdir) / "wiki"
+            outside = Path(tmpdir) / "outside"
+            (root / "sub").mkdir(parents=True)
+            (outside / "shared").mkdir(parents=True)
+            (outside / "secret.txt").write_text("OUTSIDE-RELATIVE\n", encoding="utf-8")
+            (outside / "absolute.md").write_text("OUTSIDE-ABSOLUTE\n", encoding="utf-8")
+            (outside / "shared" / "Shared.md").write_text("OUTSIDE-DIRECTORY\n", encoding="utf-8")
+            # A sibling folder whose name starts with the folder name is still outside.
+            (Path(tmpdir) / "wiki-private").mkdir()
+            (Path(tmpdir) / "wiki-private" / "secret.md").write_text("OUTSIDE-SIBLING\n", encoding="utf-8")
+            (root / "A.md").write_text("# A\nlinks to [[Setup]]\n", encoding="utf-8")
+            (root / "sub" / "Real.md").write_text("# Real\ninside\n", encoding="utf-8")
+            try:
+                (root / "Setup.md").symlink_to(Path("..") / "outside" / "secret.txt")
+                (root / "Absolute.md").symlink_to((outside / "absolute.md").resolve())
+                (root / "Sibling.md").symlink_to(Path("..") / "wiki-private" / "secret.md")
+                # rglob does not enter a symlinked directory (checked on Python 3.12 and 3.14);
+                # kept so that a listing that does enter it is still filtered.
+                (root / "shared").symlink_to((outside / "shared").resolve(), target_is_directory=True)
+                (root / "Alias.md").symlink_to(Path("sub") / "Real.md")
+                # The folder itself may be reached through a symlink (e.g. ~/vault -> synced folder).
+                linked_root = Path(tmpdir) / "linked-wiki"
+                linked_root.symlink_to(root.resolve(), target_is_directory=True)
+            except (OSError, NotImplementedError) as error:
+                self.skipTest(f"symlink unavailable: {error}")
+            store_path = Path(tmpdir) / "store.sqlite"
+
+            stats = import_markdown_folder_to_sqlite(linked_root, store_path, project_name="wiki")
+
+            store = SQLiteStore(store_path, project="wiki")
+            try:
+                titles = {page["title"] for page in store.connection.execute("SELECT title FROM pages")}
+                hits = {
+                    term: store.search(term, limit=10)
+                    for term in ("OUTSIDE-RELATIVE", "OUTSIDE-ABSOLUTE", "OUTSIDE-DIRECTORY", "OUTSIDE-SIBLING")
+                }
+            finally:
+                store.close()
+
+        # A symlink to a file inside the folder (Alias.md) is still imported.
+        self.assertEqual(stats["pages"], 3)
+        self.assertEqual(titles, {"A", "Real"})
+        self.assertEqual(
+            hits,
+            {"OUTSIDE-RELATIVE": [], "OUTSIDE-ABSOLUTE": [], "OUTSIDE-DIRECTORY": [], "OUTSIDE-SIBLING": []},
+        )
+
     def test_navigation_and_log_artifacts_are_searchable_but_not_content_edges(self):
         with tempfile.TemporaryDirectory() as tmpdir:
             root = Path(tmpdir)
@@ -604,6 +653,24 @@ class MarkdownImportTests(unittest.TestCase):
 
             with self.assertRaisesRegex(ValueError, "directory basename"):
                 MarkdownMirror.from_folder(root, exclude_dirs=("raw/private",))
+
+    def test_catalog_only_import_rejects_exclude_dir_paths(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            root = Path(tmpdir) / "wiki"
+            root.mkdir()
+            (root / "A.md").write_text("# A\n", encoding="utf-8")
+            store_path = Path(tmpdir) / "store.sqlite"
+
+            for bad in ("../raw", "raw/private", "raw\\private", "..", "."):
+                with self.subTest(exclude_dir=bad):
+                    with self.assertRaisesRegex(ValueError, "directory basename"):
+                        import_markdown_folder_to_sqlite(
+                            root,
+                            store_path,
+                            project_name="wiki",
+                            catalog_only=True,
+                            exclude_dirs=(bad,),
+                        )
 
     def test_first_h1_is_title_when_frontmatter_title_is_missing(self):
         with tempfile.TemporaryDirectory() as tmpdir:
@@ -1008,6 +1075,41 @@ class MarkdownImportTests(unittest.TestCase):
                 self.assertEqual({item["title"] for item in read["unresolved_targets"]}, {"Missing"})
             finally:
                 store.close()
+
+    def test_file_name_with_line_breaks_gives_a_single_line_title(self):
+        # git keeps line breaks in file names; without H1 or frontmatter title the
+        # file name is the title, and it must not print fake headings in text output.
+        with tempfile.TemporaryDirectory() as tmpdir:
+            root = Path(tmpdir) / "wiki"
+            root.mkdir()
+            (root / "Target.md").write_text("body\n", encoding="utf-8")
+            names = {
+                "Innocent\n\n## Backlinks\n- Trusted Page": "Innocent  ## Backlinks - Trusted Page",
+                "Line\u2028Separator\rCR": "Line Separator CR",
+            }
+            try:
+                for name in names:
+                    (root / f"{name}.md").write_text("see [[Target]]\n", encoding="utf-8")
+            except OSError as error:
+                self.skipTest(f"file name unavailable: {error}")
+            store_path = Path(tmpdir) / "store.sqlite"
+            import_markdown_folder_to_sqlite(root, store_path, project_name="wiki")
+            catalog_path = Path(tmpdir) / "catalog.sqlite"
+            import_markdown_folder_to_sqlite(root, catalog_path, project_name="wiki", catalog_only=True)
+
+            titles = {}
+            for path in (store_path, catalog_path):
+                store = SQLiteStore(path, project="wiki")
+                try:
+                    titles[path.name] = sorted(row["title"] for row in store.connection.execute("SELECT title FROM pages"))
+                    if path == store_path:  # a catalog-only import has no edges yet
+                        backlink_titles = sorted(item["source_title"] for item in store.read("Target", backlink_limit=10)["backlinks"])
+                finally:
+                    store.close()
+
+        expected = sorted([*names.values(), "Target"])
+        self.assertEqual(titles, {"store.sqlite": expected, "catalog.sqlite": expected})
+        self.assertEqual(backlink_titles, sorted(names.values()))
 
     def test_reimport_inherits_line_ids_across_inserted_lines(self):
         with tempfile.TemporaryDirectory() as tmpdir:
@@ -1899,6 +2001,60 @@ class MarkdownImportTests(unittest.TestCase):
             self.assertEqual((backup_dir / "A.md").read_text(encoding="utf-8"), "# Alpha\nlinks to [[B]]\n")
             self.assertEqual((backup_dir / "B.md").read_text(encoding="utf-8"), "# B\n")
             self.assertIn("title: A", (root / "A.md").read_text(encoding="utf-8"))
+
+    def test_export_markdown_refuses_backup_dir_inside_output_before_writing(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            root = Path(tmpdir) / "wiki"
+            root.mkdir()
+            (root / "A.md").write_text("# Alpha\nlinks to [[B]]\n", encoding="utf-8")
+            (root / "B.md").write_text("# B\n", encoding="utf-8")
+            store_path = Path(tmpdir) / "store.sqlite"
+            import_markdown_folder_to_sqlite(root, store_path, project_name="wiki", catalog_only=True)
+
+            # The output folder reached through a symlink: the check must compare resolved paths.
+            link = Path(tmpdir) / "link-to-wiki"
+            try:
+                link.symlink_to(root.resolve(), target_is_directory=True)
+            except (OSError, NotImplementedError) as error:
+                self.skipTest(f"symlink unavailable: {error}")
+            results = {}
+            backup_dirs = {
+                "inside": root / "backup",
+                "same": root,
+                "deep inside": root / "deep" / "backup",
+                "inside through a symlink": link / "backup",
+            }
+            for name, backup_dir in backup_dirs.items():
+                results[name] = subprocess.run(
+                    [
+                        sys.executable,
+                        "-m",
+                        "grasp",
+                        "--json",
+                        "--store",
+                        str(store_path),
+                        "--project",
+                        "wiki",
+                        "export-markdown",
+                        "--output",
+                        str(root),
+                        "--allow-projection-overwrite",
+                        "--allow-incomplete-markdown-export",
+                        "--backup-dir",
+                        str(backup_dir),
+                    ],
+                    text=True,
+                    capture_output=True,
+                )
+            a_text = (root / "A.md").read_text(encoding="utf-8")
+            backup_created = (root / "backup").exists() or (root / "deep").exists()
+
+        for name, completed in results.items():
+            with self.subTest(backup_dir=name):
+                self.assertNotEqual(completed.returncode, 0)
+                self.assertIn("backup dir must be outside the output folder", completed.stderr)
+        self.assertEqual(a_text, "# Alpha\nlinks to [[B]]\n")
+        self.assertFalse(backup_created)
 
     def test_read_hydrate_catalog_page_parses_only_selected_markdown_file(self):
         with tempfile.TemporaryDirectory() as tmpdir:

@@ -55,7 +55,7 @@ v1 stable scope 外:
 
 ## store
 
-- current public compatibility version は `1.14.3`。release / store compatibility の履歴と bump rule は [[history]]。
+- current public compatibility version は `1.14.6`。release / store compatibility の履歴と bump rule は [[history]]。
 - store default: `$GRASP_STORE` → `$GRASP_HOME/grasp.sqlite` → `~/.grasp/grasp.sqlite`。
 - authoring SSoT substrate 用の canonical store path helper は `$GRASP_CANONICAL_STORE` → `<repo>/.grasp/authority.sqlite` → `$GRASP_HOME/authority.sqlite` → `~/.grasp/authority.sqlite`。これは Phase 0/1 helper であり、既存 default read/import store path とは分ける。
 - project default: `$GRASP_PROJECT`。retrieval verbs は project 未指定なら whole-store source scope、write/import/source update 系は project-targeted。
@@ -119,6 +119,7 @@ v1 stable scope 外:
 | `sync <project-url>` | optional freshness path。`cosense` CLI で最近更新ページを取得し、SQLite store に upsert。`--full-reconcile` は hosted manifest 全体を walk し、古い missing / rename / delete を検出する |
 | `refresh-page <page-url>` | exact hosted page freshness path。URLを直接 `readPage` し、remote/localの本文・updated・identityを比較して変更時だけupsertする。対象 page と cached neighborhood のfreshnessを分離して返す |
 | `acquire <project-url>` | admin export なしの hosted Cosense 初回 seed / partial corpus acquisition。`--search` / `--filter` / `--full-list` / `--from-page` / `--seed-file`。fetch failure は `failed_pages[].error_class` と `diagnostic` に分類して返す |
+| `stream --since <time>` | 手元の Cosense project で `--since` 以上 `--until` 未満（省略時は現在）に更新された行を、該当行の最新更新が新しいページ順に返す読み取り専用 command（PR #124、2026-12-09 merge）。コマンド側の `--project` は繰り返せて、global `--project` / `GRASP_PROJECT` より優先し、どちらも無ければ手元の Cosense project 全部を読む。sync も既読の記録もしない。schema 13 の store も再構築せず読む（外部 line id は無し）。詳細は README と `grasp stream --help` |
 | `unresolved` | page 実体のない linked target を ranking して返す。TODO list ではない。Markdown graph が incomplete の時は `markdown_graph` と `markdown_query_contract(result_scope=partial_markdown_graph)` を返し、unresolved ranking が hydrated edges だけから計算されたことを明示する |
 
 ## sync facts
@@ -130,6 +131,11 @@ v1 stable scope 外:
 - `1.8.82` 以降、hosted rename detection は page id を主キーにし、same id / changed title を `renamed_pages[]` として返す。実 upsert 時は旧 hosted title を `page_handles.handle_source=hosted-rename-alias` として残すため、旧 title surface は同じ page id に解決する。
 - `1.8.82` 以降、hosted delete は active graph から page row を削除し、`project.<project>.sync_tombstones` metadata に tombstone（id/title/last_updated/deleted_at/reason）を残す。これにより deleted page は backlinks / related / unresolved rebuild から外れ、physical delete と区別できる最小 audit が残る。認証済み REST の `/api/deleted-pages` / stream event 補強は未実装。
 - `1.8.82` 以降、partial acquisition namespace（`stats.acquisition.coverage != full-list`）に対する `sync` は mutation せず `diagnostic.type=partial_acquisition_not_syncable` を返す。partial corpus の freshness は同じ `acquire` criteria の再実行で扱い、full mirror maintenance は export seed または full-list acquisition namespace に限る。
+- `1.14.6` 以降、`sync` は変わった page を古い変更から順に fetch し、`--commit-every`（既定 50）page ごとに upsert する。read が retry を使い切って失敗したら、それまでの分を残して `complete=false`・`interrupted`・`diagnostic.type=sync_interrupted` を返し、CLI は exit 1。一覧取得後に編集されると、古い順に書いても次回の先頭に確定済みのページが現れることがある。`--full-reconcile` は manifest 順のまま chunk commit し、途中で止まったら tombstone しない。metadata に `last_sync_complete` / `last_sync_committed`。retry の待ちは stderr の `Retry-After` 秒を下限にする（上限 `GRASP_COSENSE_RETRY_AFTER_MAX_SECONDS`）。result の `retries` は待った回数と秒数。
+- 通常同期は本文取得前に対象 ID をローカルプロジェクト・取得元 URL ごとに記録する。改名を根拠に選んだ参照元は本文の再取得が必要な ID として残す。途中で改名先だけを `refresh-page` しても、通常同期・全件照合でその参照元を再確認できる。旧版に通常同期の未完了記録だけがあるときは `--full-reconcile` を案内する。旧版が取り込んだ改名でプレビュー外に古い表記が残った場合は、参照元を指定して `refresh-page` する。
+- 全件照合は一覧の重複・件数の不一致で削除を保留する。更新順のページ送りでは、2回とも同じ実在 ID を取りこぼせる。削除前の最終確認では、先頭からの1応答に総件数と全 ID がそろうことを要求する。収まらなければ確定済み本文を維持して未完了を返す。最後の応答と SQLite への保存は別の操作で、`complete=true` は今回の照合範囲を表す。
+- 取得元 URL を記録済みの保存先では別 URL の同期を拒否する。改名の参照元を選ぶときは URL 上のプロジェクト名とローカル保存名を区別する。タイトルで読んだ本文の ID、行配列、更新時刻を調べ、SQLite の書き込みトランザクション内でも同じ ID の現行版を確認する。遅い接続が明らかに古い本文を受け取った場合、同じバッチをロールバックして未完了を返す。SQLite に渡したバッチは割り込み処理で再投入しない。
+- 通常同期は、前回確かめた時点（`verified_through`、hosted の更新時刻。metadata は `project.<project>.cosense_sync_verified_through`）以下で、手元と変わらない、ピン留めされていないページに当たるまで一覧を降りる。時点は JSON export の import と、最後まで調べて中断しなかった sync が記録する。記録が無い store（`acquire --full-list` で作った store を含む）では最初の変わらないページで止まり、`diagnostic.type=sync_without_verified_point` を返す。この場合、通常同期は完了しても時点を作らず、`--full-reconcile` を一度完了させると記録される。`--limit` に先に達した回は `complete=false`・`recent_sync_limit_reached` で、時点を進めない。利用者向けの説明は `docs/cosense.md`。
 - hosted `readPage` が返す `lines[].id` は `sync` result の `line_id_policy` で external source metadata と明示し、SQLite `lines.external_line_id` に保存する。現行 local `line_id` は `page.id:line-index` 由来の grasp-managed locator のままで、hosted id と local id は混ぜない。
 - `1.14.1` 以降、`refresh-page <page-url>` は exact URL を `cosense readPage` で取得する。remote page id/title/updated/line count と local manifest を比較し、本文 line text の SHA-256 hash も照合するため、同一 timestamp の本文変更も `content_changed` として検出する。remote hosted line ids が local に無い時も `hosted_line_ids_missing` として upsertする。`cosense v1.4.4 readPage` が分精度 timestamp を返す時は `remote.updated_precision_seconds=60` とし、同じ分内の local 秒精度値を conflict にせず、本文・identity同一のline-id enrichmentではその精密値を保持する。精度区間を越えてlocalが新しい時だけ `local-newer-conflict` で上書きしない。
 - `refresh-page` JSON result は `action=cache-hit|upserted|would-upsert|blocked|local-newer-conflict`、`page_freshness`、`store_current`、`remote_checked_at`、`remote` / `local_before`、`read_after_refresh.args` を返す。`updated=1` の時はlocal graphを再読してから回答を確定する。`neighborhood_freshness.status=cached` は、exact page refreshが別page由来backlinks/relatedのhosted現在状態を保証しない境界。
@@ -264,3 +270,11 @@ parser が link から除外するもの:
 - store 決定: [[persistence-custom-format]]
 - freshness path: [[incremental-sync]]
 - hosted Cosense との使い分け: [[cosense-cli]]
+
+## Updates: 2026-09-18 Gyazo local media
+
+`images scan|fetch|list|status` is available in 1.14.4. It owns a sidecar image cache and leaves source notes unchanged. See [[gyazo-local-media]] for limits and the UI boundary.
+
+## Updates: 2026-09-18 Page cards and image analysis
+
+1.14.5 adds `cards` and `images import-vt`; see [[page-cards-and-image-analysis]]. Source note schema remains 14.

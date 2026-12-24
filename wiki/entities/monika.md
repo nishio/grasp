@@ -63,3 +63,8 @@ Monika は逆引き（「この範囲を指す Link を全て」）を専用 ver
 
 - grasp repo で Monika を dogfood して、wiki の current facts の陳腐化をどれだけ拾えるか（検出したい変化が「関数の中身」なのか「CLI の出力契約」なのかで、セレクタの粒度が変わる）。
 - grasp のページ・行を Monika の Resource として扱う拡張（resource = grasp store の page、query = `line_id`）を書けば、grasp の行とコードの範囲を相互に結べる。grasp 側に入れるのでなく、Monika 側の拡張として外に置けるか。
+
+## Updates
+
+- 2026-12-25: 本文は v0.1.0（2026-11-08）を読んだもの。上流の main では 2026-12-05 の commit `9e0401d` で `check` が変わった。Link ごとに 1 件の結果を返し、解決できない Link があっても残りの検査を続ける。見出しの改名などで何も選ばなくなった端点は、Capture が無ければ不合格になる。commit の説明と AGENT_GUIDE の差分を読んだだけで、動かしてはいない
+- 2026-12-25: nishio の案（2026-12-08）で、grasp の長い文書の範囲に向けてリンクを張ることを検討した（[[link-to-a-range]]。実装は未決）。grasp が ID を振る行でも、新しいストアに取り込むと同じ ID が別の行を指すことがあったので、上の 1 の「保存した content との比較」は、grasp が所有するページにも要る
