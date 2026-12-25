@@ -2205,3 +2205,10 @@ Implemented [[gyazo-local-media]]: scan references, reuse local files, bounded f
 ## [2026-12-25 00:34] docs | 非公開の repo の名前を 3 ページから外した
 - [[parallel-write-stress-remeasure-2026-08-24]] の測定対象 2 つを「wiki A」「wiki B」と書き換え、[[delivery-cli-plus-skill]] と [[whole-store-graph-and-cross-project-edges]] の名前とパスを一般の書き方にした。数値と結論は変えていない
 - direct Markdown patch fallback: この worktree に `.grasp/file-back.sqlite` が無いので Markdown を直接直した。primary の store で `reconcile-markdown --dry-run` → reconcile を行うこと
+
+## [2026-12-25 13:45] implementation+file-back | 7 月 2 日の未 merge の branch から、直し 2 つと記録を main に入れた
+- code: `import --markdown --catalog-only` が frontmatter の `id` を読むようにした（`read --hydrate` が page id の食い違いで止まっていた）。重複する `id` と UTF-8 でない file は、通常の import と同じく目録だけの取り込みでも断る。[[grasp-v1-implemented]] / [[grasp-backlog]] を更新
+- code: 書き込み対象以外の projection が dirty な時、`page_update` + `event_revert` を残さず、SQLite を変える前に断る。[[grasp-v1-implemented]] / [[sqlite-ssot-write-plan]] を更新
+- 記録: 2026-07-02 の整理を [[positioning-two-personas]]（wiki forest という出し方。README には未反映）、[[come-from-declared-gather]]、[[write-layer-alpha-and-replay-test]] に入れた
+- 入れなかったもの: 並行書き込みの閾値の既定（0.70 / 0.75）、throughput gate の追加、`write-page --release-claim`、preflight の `--base auto` の変更。閾値は当時の測定でも通らず、[[parallel-write-stress-remeasure-2026-08-24]] で claim は消失の防止にも速さにも要らないと分かったため。`write-status --strict` の誤検出の直しは、付いていたテストが今の main でも通るので不要だった
+- direct Markdown patch fallback: この worktree に `.grasp/file-back.sqlite` が無いので Markdown を直接直した。primary の store で `reconcile-markdown --dry-run` → reconcile を行うこと
